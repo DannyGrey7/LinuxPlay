@@ -1503,7 +1503,7 @@ def _input_ll_flags():
     return [
         "-fflags","nobuffer","-avioflags","direct",
         "-use_wallclock_as_timestamps","1",
-        "-thread_queue_size","64",
+        # No -thread_queue_size: ffmpeg 9.1 made it output-only and every encoder exits 234 on it.
         "-probesize","32",
         "-analyzeduration","0",
     ]
