@@ -518,6 +518,24 @@ The tests are standalone self-checking scripts (`test_*.py`), tied together by
   `tools/analyze_client_log.py` summarises its log or a normal client log, old or new
   format, for a before/after comparison.
 
+## Lint and type check
+
+Run these before committing. Both pass with zero errors today, so anything they report
+is new. They run through `uvx` (part of [uv](https://docs.astral.sh/uv/)), so neither tool
+is installed into `.venv`:
+
+```bash
+uvx ruff@0.17.6 check .     # config: ruff.toml
+uvx pyright@1.1.414         # config: pyrightconfig.json (uses .venv for imports)
+```
+
+- The versions are pinned so a new release cannot add findings on its own. Raise them
+  on purpose, then fix or configure whatever the new version reports.
+- Lint only: there is no `ruff format`, so diffs stay small and upstream merges stay clean.
+- ruff checks bug-level rules (pyflakes, pycodestyle errors, bugbear), not style.
+- pyright runs in basic mode with its noisiest checks turned off (PyQt5 stub gaps,
+  attributes set at runtime, Optional narrowing). `pyrightconfig.json` says which ones and why.
+
 ---
 
 ## Security (Please Read!!)

@@ -1788,7 +1788,6 @@ def _pick_encoder_args(codec: str, hwenc: str, preset: str, gop: str, qp: str,
             hwenc = "cpu"
 
     adaptive = getattr(HOST_ARGS, "adaptive", False)
-    bitrate_s = str(bitrate or "").lower()
 
     if "vaapi" in hwenc:
         if bitrate and str(bitrate).lower() not in ("0", "auto"):
@@ -4236,7 +4235,7 @@ def _acquire_instance_lock(args) -> bool:
     logging.error("A LinuxPlay host is already running (%s) — exiting.", info)
     if getattr(args, "gui", False):
         try:
-            app = QApplication.instance() or QApplication(sys.argv)
+            _app = QApplication.instance() or QApplication(sys.argv)  # held so the box has a live app
             QMessageBox.information(
                 None,
                 "LinuxPlay host already running",

@@ -311,6 +311,7 @@ def detect_network_mode(host_ip: str) -> str:
                 if "wireless" in medium or "802.11" in medium:
                     return "wifi"
             return "lan"
+        return "lan"
     except Exception:
         return "lan"
 
@@ -2954,7 +2955,7 @@ class GamepadThread(threading.Thread):
                 logging.info("Gamepad capture is not supported on macOS yet — controller input disabled.")
             return
         try:
-            from evdev import ecodes, InputDevice
+            from evdev import ecodes
         except Exception:
             return
 
@@ -3795,9 +3796,8 @@ def keep_previous_logs(path, keep=3):
         pass
 
 def main():
-    import os, sys, argparse, psutil, time, logging
+    import os, psutil, time, logging
     from PyQt5.QtWidgets import QApplication, QMessageBox
-    from PyQt5.QtGui import QSurfaceFormat
 
     p = argparse.ArgumentParser(description="LinuxPlay Client (Linux/Windows/macOS)")
     p.add_argument("--decoder", choices=["none", "h.264", "h.265"], default="none",

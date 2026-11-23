@@ -8,7 +8,6 @@ does not fire while audio is flowing. SDL's dummy driver keeps it silent.
 """
 import logging
 import os
-import socket
 import subprocess
 import sys
 import time

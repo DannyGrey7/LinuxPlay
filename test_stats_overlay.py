@@ -38,7 +38,7 @@ ok("host STATS payload round-trips into the client's parser")
 # (after two days the lifetime average barely moved, so "host 24 fps" sat
 # beside the client's 29 fps); a static desktop decays to 0.
 store = {}
-for i, t in enumerate(range(0, 11)):                  # one progress block per second
+for t in range(0, 11):                  # one progress block per second
     host._progress_update(store, f"frame={30 * t}")
     host._progress_update(store, f"total_size={500_000 * t}")
     store_t = 1000.0 + t

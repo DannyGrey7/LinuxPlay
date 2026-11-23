@@ -5,7 +5,6 @@ login runner, the single-instance lock, and the generated desktop entry.
 Nothing here needs a display or a live host; the lock tests use a child process
 that holds the lock the way host.py does.
 """
-import json
 import os
 import subprocess
 import sys
@@ -15,7 +14,7 @@ import time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import hostcmd      # noqa: E402
 import hostlock     # noqa: E402
-import autostart_host  # noqa: E402
+import autostart_host  # noqa: E402, F401  (must import cleanly)
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 PY = os.path.join(HERE, ".venv", "bin", "python")

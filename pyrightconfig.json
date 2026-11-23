@@ -1,0 +1,20 @@
+{
+  "venvPath": ".",
+  "venv": ".venv",
+  "exclude": [".venv", "**/__pycache__", "issued_clients"],
+  "typeCheckingMode": "basic",
+
+  // Off: ~370 errors that are stub noise, not bugs. PyQt5's stubs lack Qt.white/Qt.Key_*,
+  // HostState gets attributes at runtime, cryptography returns key-type unions,
+  // and Optional values are narrowed by runtime checks pyright cannot follow.
+  "reportAttributeAccessIssue": "none",
+  "reportOptionalMemberAccess": "none",
+  "reportOptionalSubscript": "none",
+  "reportOptionalOperand": "none",
+  "reportArgumentType": "none",
+  "reportCallIssue": "none",
+  "reportOperatorIssue": "none",
+  "reportGeneralTypeIssues": "none",
+  // pynvml is an optional import (NVIDIA only).
+  "reportMissingImports": "warning"
+}

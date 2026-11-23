@@ -16,7 +16,7 @@ import hostlock
 from PyQt5.QtWidgets import (
     QApplication, QWidget, QTabWidget, QVBoxLayout, QHBoxLayout,
     QFormLayout, QComboBox, QCheckBox, QPushButton, QGroupBox,
-    QLineEdit, QTextEdit, QLabel, QMessageBox, QListWidget, QScrollArea
+    QLineEdit, QTextEdit, QLabel, QMessageBox, QListWidget
 )
 from PyQt5.QtGui import QPalette, QColor
 from PyQt5.QtCore import Qt, QTimer, QObject, pyqtSignal
@@ -869,15 +869,6 @@ class HostTab(QWidget):
             "debug": self.debugCheck.isChecked(),
             "capture": (self.linuxCaptureCombo.currentData() if hasattr(self, "linuxCaptureCombo") else "auto")
         }
-        kms_dev = getattr(self, "kmsDeviceEdit", None)
-        if kms_dev is not None and hasattr(kms_dev, "text"):
-            try:
-                val = kms_dev.text().strip()
-                if val:
-                    cfg["kms_device"] = val
-            except Exception:
-                pass
-        return cfg
 
     def _save_current(self):
         data = load_cfg()
