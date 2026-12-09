@@ -11,7 +11,10 @@ import threading
 import shutil
 
 import hostcmd
-import hostlock
+try:
+    import hostlock        # fcntl-based: Unix only; a Windows client has no host to guard
+except ImportError:
+    hostlock = None
 try:
     import netprobe
 except Exception:
