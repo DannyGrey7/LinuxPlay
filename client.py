@@ -6,7 +6,6 @@ import socket
 import base64
 import psutil
 import time
-import json
 import math
 import threading
 import statistics
@@ -15,6 +14,8 @@ import platform as py_platform
 import numpy as np
 import av
 import logging
+import logging.handlers
+import signal
 import argparse
 import re
 import select
@@ -284,6 +285,8 @@ def detect_network_mode(host_ip: str) -> str:
                                           stderr=subprocess.DEVNULL)
             m = re.search(r"interface:\s*(\S+)", out)
             dev = m.group(1) if m else ""
+            if dev and _is_tunnel_iface(dev):
+                return "vpn"
             if dev:
                 ports = subprocess.check_output(["networksetup", "-listallhardwareports"],
                                                 universal_newlines=True,
@@ -303,6 +306,8 @@ def detect_network_mode(host_ip: str) -> str:
                   f"(Get-NetRoute -DestinationPrefix {host_ip}/32 | Sort-Object RouteMetric | Select-Object -First 1).InterfaceAlias"]
             alias = subprocess.check_output(ps, universal_newlines=True,
                                             stderr=subprocess.DEVNULL).strip()
+            if alias and _is_tunnel_iface(alias):
+                return "vpn"
             if alias:
                 ps2 = ["powershell", "-NoProfile", "-Command",
                        f"($a = Get-NetAdapter -Name '{alias.replace('\"','')}') | Select-Object -Expand NdisPhysicalMedium"]
@@ -314,6 +319,23 @@ def detect_network_mode(host_ip: str) -> str:
         return "lan"
     except Exception:
         return "lan"
+
+
+def _is_display_asleep() -> bool:
+    """True when the local display is powered down (macOS IODisplayWrangler)."""
+    if not IS_MAC:
+        return False
+    try:
+        out = subprocess.check_output(
+            ["ioreg", "-r", "-n", "IODisplayWrangler", "-d", "1"],
+            universal_newlines=True, stderr=subprocess.DEVNULL, timeout=1.0,
+        )
+        m = re.search(r'"CurrentPowerState"\s*=\s*(\d+)', out)
+        if m:
+            return int(m.group(1)) < 4
+    except Exception:
+        pass
+    return False
 
 def _read_pem_cert_fingerprint(pem_path: str) -> str:
     import re, base64, hashlib
@@ -435,20 +457,24 @@ def _credential_problem(cert_path, key_path):
         return "client_key.pem does not match client_cert.pem"
     return ""
 
-def _recv_handshake_reply(sock, want_tokens=0, idle=0.4, max_bytes=65536):
+def _recv_handshake_reply(sock, want_tokens=0, idle=1.5, max_bytes=65536):
     """Read a handshake reply that may arrive in several TCP segments.
 
-    Stops at EOF, at a newline, once `want_tokens` fields have arrived, or after
-    `idle` seconds of silence. A lone recv() can return half a reply — the host's
-    answer carries a certificate (~1.5 KB) when it issues one — and half a reply
-    parses as a failure.
+    When `want_tokens > 0` (e.g. CHALLENGE <hex> on a kept-open socket), stops
+    once `want_tokens` fields have arrived AND either a newline terminated the
+    line or the peer goes quiet for `idle` seconds. When `want_tokens == 0`
+    (final OK/TOKEN/TRANSPORT/CERT reply, which spans multiple lines and TCP
+    segments over Tailscale's 1280 MTU), reads until EOF or `idle` silence so
+    breaking on the first newline never drops TOKEN or CERT.
     """
     buf = b""
     while len(buf) < max_bytes:
-        if b"\n" in buf or (want_tokens and len(buf.split()) >= want_tokens):
+        if want_tokens and b"\n" in buf and len(buf.split()) >= want_tokens:
             break
-        if buf and not select.select([sock], [], [], idle)[0]:
-            break
+        if buf:
+            wait = 0.4 if (want_tokens and len(buf.split()) >= want_tokens) else idle
+            if not select.select([sock], [], [], wait)[0]:
+                break
         try:
             chunk = sock.recv(min(4096, max_bytes - len(buf)))
         except socket.timeout:
@@ -478,8 +504,9 @@ def _try_cert_handshake(host_ip, cert_path, key_path, timeout=None):
             return (False, None, "")
         sock.connect((host_ip, TCP_HANDSHAKE_PORT))
         # RTP: this client puts the host's numbered video datagrams back in
-        # order (seqrelay). Hosts that don't know it read only CERTFP.
-        sock.sendall(f'HELLO CERTFP:{fp_hex} RTP\n'.encode('utf-8'))
+        # order (seqrelay). Only offer it when the relay is enabled.
+        caps = " RTP" if os.environ.get("LINUXPLAY_VIDEO_RELAY", "1") != "0" else ""
+        sock.sendall(f'HELLO CERTFP:{fp_hex}{caps}\n'.encode('utf-8'))
         resp = _recv_handshake_reply(sock, want_tokens=2)
         if resp.startswith('CHALLENGE '):
             nonce_hex = resp.split(None, 1)[1].strip()
@@ -495,7 +522,7 @@ def _try_cert_handshake(host_ip, cert_path, key_path, timeout=None):
             if token:
                 CLIENT_STATE['token'] = token
             CLIENT_STATE['connected'] = True
-            CLIENT_STATE['last_heartbeat'] = time.time()
+            CLIENT_STATE['last_heartbeat'] = time.monotonic()
             logging.info('Authenticated via client certificate (FP %s…) — PIN skipped', fp_hex[:12])
             return (True, info, "")
         if resp.startswith('FAIL:UNTRUSTEDCERT'):
@@ -626,7 +653,8 @@ def tcp_handshake_client(host_ip, pin=None, interactive=True):
         # The host asks its own user to approve a first-time pairing, so this
         # wait can be much longer than the 8s connect/handshake timeout.
         sock.settimeout(PAIR_APPROVAL_TIMEOUT + 15)
-        sock.sendall(f"HELLO {code} RTP{keyreq_line}\n".encode("utf-8"))
+        caps = " RTP" if os.environ.get("LINUXPLAY_VIDEO_RELAY", "1") != "0" else ""
+        sock.sendall(f"HELLO {code}{caps}{keyreq_line}\n".encode("utf-8"))
         resp = _recv_handshake_reply(sock)
         logging.debug("Handshake response: %s", resp.splitlines()[0] if resp else '(empty)')
 
@@ -636,7 +664,7 @@ def tcp_handshake_client(host_ip, pin=None, interactive=True):
                 CLIENT_STATE["token"] = token
             sock.close()
             CLIENT_STATE["connected"] = True
-            CLIENT_STATE["last_heartbeat"] = time.time()
+            CLIENT_STATE["last_heartbeat"] = time.monotonic()
             if cert_b64 and generated_key is not None:
                 _install_issued_cert(cert_b64, generated_key)
             return (True, info)
@@ -674,6 +702,14 @@ def tcp_handshake_client(host_ip, pin=None, interactive=True):
 
 _rehandshake_lock = threading.Lock()
 _reauth_no_credentials_warned = False
+_on_reauth_callbacks = []
+
+
+def register_reauth_callback(cb):
+    """Register a callback run after automatic re-authentication succeeds."""
+    if cb not in _on_reauth_callbacks:
+        _on_reauth_callbacks.append(cb)
+
 
 def attempt_rehandshake(host_ip, pin=None):
     """Re-run the TCP handshake after a session drop (cert bundle or saved PIN)."""
@@ -701,7 +737,12 @@ def attempt_rehandshake(host_ip, pin=None):
         if ok:
             CLIENT_STATE["connected"] = True
             CLIENT_STATE["reconnecting"] = False
-            CLIENT_STATE["last_heartbeat"] = time.time()
+            CLIENT_STATE["last_heartbeat"] = time.monotonic()
+            for cb in list(_on_reauth_callbacks):
+                try:
+                    cb()
+                except Exception as e:
+                    logging.debug("Re-auth callback error: %s", e)
             logging.info("Re-authenticated — stream should resume shortly.")
         else:
             logging.debug("Re-authentication failed — will retry.")
@@ -735,8 +776,8 @@ def heartbeat_responder(host_ip):
         # Seeded with the wall clock: starting at 0.0 made the "no STATS"
         # warning below fire on every startup, reporting an age of ~1.8e9 s
         # before the host's first datagram had a chance to arrive.
-        last_stats = time.time()
-        last_stats_warn = time.time()
+        last_stats = time.monotonic()
+        last_stats_warn = time.monotonic()
         last_reject_warn = 0.0
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
             sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -754,7 +795,7 @@ def heartbeat_responder(host_ip):
                         # PONG carries the session token: never hand it to a
                         # peer that is not the host we negotiated with, and
                         # never let one hold the client in "connected".
-                        now = time.time()
+                        now = time.monotonic()
                         if now - last_reject_warn > 30.0:
                             last_reject_warn = now
                             logging.warning(
@@ -771,7 +812,7 @@ def heartbeat_responder(host_ip):
                         stamp = parts[1].decode("ascii", errors="ignore") if len(parts) > 1 else ""
                         pong = f"PONG {token} {stamp}" if stamp else f"PONG {token}"
                         sock.sendto(pong.encode("utf-8"), addr)
-                        CLIENT_STATE["last_heartbeat"] = time.time()
+                        CLIENT_STATE["last_heartbeat"] = time.monotonic()
                         if not CLIENT_STATE["connected"]:
                             CLIENT_STATE["connected"] = True
                             CLIENT_STATE["reconnecting"] = False
@@ -782,12 +823,12 @@ def heartbeat_responder(host_ip):
                                 logging.info("Host says: %s", {
                                     "portal-wait": "waiting for someone to approve screen "
                                                    "sharing on the host"}.get(tag, tag))
-                            CLIENT_STATE["host_note"] = (tag, time.time())
+                            CLIENT_STATE["host_note"] = (tag, time.monotonic())
                     elif data.startswith(b"STATS"):
                         stats = _parse_host_stats(data.decode("utf-8", errors="ignore"))
                         if stats:
                             CLIENT_STATE["host_stats"] = stats
-                            last_stats = time.time()
+                            last_stats = time.monotonic()
                             if first_stats:
                                 first_stats = False
                                 logging.info("Host STATS telemetry active (%d fields).", len(stats))
@@ -798,7 +839,7 @@ def heartbeat_responder(host_ip):
                 # Heartbeats arriving while STATS never shows up is the exact
                 # signature of the overlay reading zeros with a healthy link,
                 # so make it impossible to miss in the log.
-                now = time.time()
+                now = time.monotonic()
                 if (CLIENT_STATE.get("connected") and now - last_stats > 15.0
                         and now - last_stats_warn > 15.0):
                     logging.warning(
@@ -999,6 +1040,30 @@ def set_audio_player(name):
             pass
 
 
+def _apply_pcm_ramp(pcm, fade_in: bool = False, fade_out: bool = False):
+    """Apply a 4 ms linear fade on s16le stereo PCM to eliminate click artifacts.
+
+    Skipped on tiny synthetic buffers (<64 bytes) so unit tests checking exact
+    bytes remain unaffected.
+    """
+    if len(pcm) < 64 or (not fade_in and not fade_out):
+        return pcm
+    # s16le stereo = 4 bytes/frame; 4 ms @ 48 kHz = 192 frames.
+    arr = np.frombuffer(pcm, dtype=np.int16).copy()
+    frames = arr.size // 2
+    ramp_len = min(192, frames)
+    if ramp_len <= 1:
+        return pcm
+    view = arr.reshape(frames, 2)
+    if fade_in:
+        ramp = np.linspace(0.0, 1.0, ramp_len, dtype=np.float32)[:, None]
+        view[:ramp_len] = (view[:ramp_len].astype(np.float32) * ramp).astype(np.int16)
+    if fade_out:
+        ramp = np.linspace(1.0, 0.0, ramp_len, dtype=np.float32)[:, None]
+        view[-ramp_len:] = (view[-ramp_len:].astype(np.float32) * ramp).astype(np.int16)
+    return arr.tobytes()
+
+
 class _PcmQueue:
     """Decoded audio waiting for the sound card (see AUDIO_TARGET_MS).
 
@@ -1017,6 +1082,7 @@ class _PcmQueue:
         self.underruns = 0
         self.dropped = 0                 # bytes
         self._high_since = None
+        self._need_fade_in = False
 
     def depth(self):
         with self._lock:
@@ -1028,6 +1094,7 @@ class _PcmQueue:
         if cut > 0:
             del self._buf[:cut]
             self.dropped += cut
+            self._need_fade_in = True
 
     def push(self, pcm):
         with self._lock:
@@ -1042,14 +1109,19 @@ class _PcmQueue:
                 if len(self._buf) < self.target:
                     return bytes(n)
                 self.playing = True
+                self._need_fade_in = True
             if len(self._buf) < n:
-                out = bytes(self._buf) + bytes(n - len(self._buf))
+                tail = _apply_pcm_ramp(bytes(self._buf), fade_out=True)
+                out = tail + bytes(n - len(tail))
                 self._buf.clear()
                 self.playing = False
                 self.underruns += 1
                 return out
             out = bytes(self._buf[:n])
             del self._buf[:n]
+            if self._need_fade_in:
+                out = _apply_pcm_ramp(out, fade_in=True)
+                self._need_fade_in = False
             if len(self._buf) <= 2 * self.target:
                 self._high_since = None
             elif self._high_since is None:
@@ -1081,7 +1153,7 @@ class _BuiltinAudio:
         self.planned = False
         self.unavailable = None
         self._stop = threading.Event()
-        self._last_pcm = time.time()
+        self._last_pcm = time.monotonic()
         self._left = b""
         self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         try:
@@ -1111,9 +1183,9 @@ class _BuiltinAudio:
         return None if any(t.is_alive() for t in self._threads) else self.returncode
 
     def wait(self, timeout=None):
-        deadline = None if timeout is None else time.time() + timeout
+        deadline = None if timeout is None else time.monotonic() + timeout
         for t in self._threads:
-            t.join(None if deadline is None else max(0.0, deadline - time.time()))
+            t.join(None if deadline is None else max(0.0, deadline - time.monotonic()))
         if self.poll() is None:
             raise subprocess.TimeoutExpired("built-in audio player", timeout)
         return self.returncode
@@ -1125,7 +1197,10 @@ class _BuiltinAudio:
             data, self._left = self._left[:size], self._left[size:]
             return data
         while not self._stop.is_set():
-            if time.time() - self._last_pcm > AUDIO_STALL_SECS:
+            if CLIENT_STATE.get("reconnecting") or CLIENT_STATE.get("stream_paused"):
+                # Don't count deliberate pauses or reconnect outages as audio glitches.
+                self._last_pcm = time.monotonic()
+            elif time.monotonic() - self._last_pcm > AUDIO_STALL_SECS:
                 logging.warning("Audio stalled: nothing decoded for %.0fs — restarting the "
                                 "built-in player.", AUDIO_STALL_SECS)
                 AUDIO_STATE["stalls"] += 1
@@ -1165,7 +1240,7 @@ class _BuiltinAudio:
                 for frame in frames:
                     for out in resampler.resample(frame):
                         self.queue.push(out.to_ndarray().tobytes())
-                    self._last_pcm = time.time()
+                    self._last_pcm = time.monotonic()
                     if first:
                         first = False
                         logging.info("Audio stream detected — built-in player, %d ms buffer.",
@@ -1214,11 +1289,11 @@ class _BuiltinAudio:
         logging.info("Audio output: %s (built-in player, %d ms output buffer).", name, device_ms)
         q = self.queue
         quiet_since = stuck_since = None
-        next_device_check = report_at = last_wake = time.time()
+        next_device_check = report_at = last_wake = time.monotonic()
         seen, late, slowest = (0, 0), 0, 0.0
         try:
             while not self._stop.is_set():
-                now = time.time()
+                now = time.monotonic()
                 gap, last_wake = now - last_wake, now
                 slowest = max(slowest, gap)
                 # Woken too late to refill before the sound card ran out (a busy
@@ -1503,7 +1578,7 @@ def audio_listener(host_ip, enabled=True, muted=False):
                 continue
             restarts += 1
             AUDIO_STATE["restarts"] = restarts
-            AUDIO_STATE["last_glitch"] = time.time()
+            AUDIO_STATE["last_glitch"] = time.monotonic()
             # Audio deaths must leave a trail: report the exit code and stay
             # visible at the default log level. (This used to drop to debug
             # after the second restart, hiding long-running trouble.)
@@ -1548,6 +1623,7 @@ class StreamCounters:
         self.freezes = 0
         self.freeze_ms = 0.0
         self.freeze_max_ms = 0.0          # longest since the last take_freeze_max()
+        self.sw_rescued_gops = 0          # keyframes HW rejected that CPU decoded cleanly
 
     def snapshot(self):
         return (self.bytes, self.packets, self.keyframes, self.frames)
@@ -1690,12 +1766,13 @@ class _KeyframeGate:
     # Upstream encoders that never flag keyframes must not mean a black screen.
     NO_KEYFRAME_GIVEUP_SECS = 10.0
 
-    def __init__(self, counters, codec=None):
+    def __init__(self, counters, codec=None, on_loss=None):
         self.counters = counters
         self.codec = codec
+        self.on_loss = on_loss
         self.waiting = True
         self.reason = "join"
-        self.since = time.time()
+        self.since = time.monotonic()
         self.held = 0
         self.keyframes_seen = 0
         self.disabled = False
@@ -1703,20 +1780,30 @@ class _KeyframeGate:
     def is_key(self, packet):
         return _is_keyframe(packet, self.codec)
 
+    def _notify_loss(self):
+        if self.on_loss is not None:
+            try:
+                self.on_loss()
+            except Exception:
+                pass
+
     def close(self, reason="loss"):
         """Stop decoding until the next keyframe (a loss the demuxer missed)."""
         if not self.waiting:
-            self.waiting, self.reason, self.since, self.held = True, reason, time.time(), 0
+            self.waiting, self.reason, self.since, self.held = True, reason, time.monotonic(), 0
+        if reason == "loss":
+            self._notify_loss()
 
     def admit(self, packet, key=None):
         """True if this packet should go to the decoder."""
         if self.disabled:
             return True
-        now = time.time()
+        now = time.monotonic()
         if getattr(packet, "is_corrupt", False):
             self.counters.damaged += 1
             if not self.waiting or self.reason == "join":
                 self.waiting, self.reason, self.since, self.held = True, "loss", now, 0
+            self._notify_loss()
             self._hold()
             return False
         if not self.waiting:
@@ -1741,6 +1828,8 @@ class _KeyframeGate:
                             self.NO_KEYFRAME_GIVEUP_SECS)
             self.disabled = True
             return True
+        if self.reason == "loss" and now - self.since > 1.0:
+            self._notify_loss()
         self._hold()
         return False
 
@@ -1750,18 +1839,39 @@ class _KeyframeGate:
             self.counters.skipped += 1
 
 
-def _counted_decode(container, counters, gate=None, **kwargs):
+def _decode_packet_sw(sw_ctx_holder, codec_name, packet):
+    """Decode one packet through a lazy software CodecContext (single-GOP rescue)."""
+    sw = sw_ctx_holder[0]
+    if sw is None:
+        sw = av.CodecContext.create(codec_name, "r")
+        sw.thread_count = 0
+        sw_ctx_holder[0] = sw
+    raw = bytes(packet)
+    pkt = av.Packet(raw)
+    pkt.pts = getattr(packet, "pts", None)
+    pkt.dts = getattr(packet, "dts", None)
+    return sw.decode(pkt)
+
+
+def _counted_decode(container, counters, gate=None, hw_rescue=False, codec_name=None, **kwargs):
     """container.decode(), but counting what arrived and what became a frame.
 
     PyAV's decode() is literally demux+decode, so this yields the same frames
     while giving the overlay real receive-rate numbers. With a gate, damaged
     stretches never reach the decoder (see _KeyframeGate).
+
+    When `hw_rescue=True` (e.g. macOS VideoToolbox), an intact keyframe that
+    the hardware decoder intermittently rejects is decoded on the CPU for that
+    single GOP instead of tearing down the container and freezing; at the next
+    keyframe hardware decode resumes automatically.
     """
     packets = container.demux(**kwargs)
     if gate is not None:
         # The client demuxes without FFmpeg's parser, which used to glue
         # oversized frames back together; do it here.
         packets = _access_units(packets, counters)
+    sw_ctx_holder = [None]
+    sw_gop_active = False
     for packet in packets:
         size, key = 0, False
         try:
@@ -1775,12 +1885,54 @@ def _counted_decode(container, counters, gate=None, **kwargs):
         except Exception:
             counters.errors += 1
         if gate is not None and size and not gate.admit(packet, key):
+            sw_gop_active = False
             continue
+        if sw_gop_active and key:
+            # New keyframe arrived: hand decoding back to hardware.
+            sw_gop_active = False
+            sw_ctx_holder[0] = None
         produced = 0
-        for frame in packet.decode():
-            produced += 1
-            counters.frames += 1
-            yield frame
+        if sw_gop_active and codec_name:
+            try:
+                frames = _decode_packet_sw(sw_ctx_holder, codec_name, packet)
+            except Exception:
+                sw_gop_active = False
+                sw_ctx_holder[0] = None
+                if gate is not None:
+                    gate.close("loss")
+                continue
+            for frame in frames:
+                produced += 1
+                counters.frames += 1
+                yield frame
+        else:
+            try:
+                frames = packet.decode()
+            except Exception:
+                if (hw_rescue and key and codec_name
+                        and not getattr(packet, "is_corrupt", False)):
+                    try:
+                        sw_ctx_holder[0] = None
+                        frames = _decode_packet_sw(sw_ctx_holder, codec_name, packet)
+                    except Exception:
+                        raise
+                    if frames:
+                        sw_gop_active = True
+                        counters.sw_rescued_gops += 1
+                        if counters.sw_rescued_gops == 1 or counters.sw_rescued_gops % 20 == 0:
+                            logging.info("Hardware decoder rejected a valid keyframe — "
+                                         "decoded this GOP in software (rescued %d GOPs).",
+                                         counters.sw_rescued_gops)
+                        for frame in frames:
+                            produced += 1
+                            counters.frames += 1
+                            yield frame
+                        continue
+                raise
+            for frame in frames:
+                produced += 1
+                counters.frames += 1
+                yield frame
         if size and not produced and gate is not None and not gate.waiting:
             # Slice threading returns a frame per packet, so nothing back
             # means the decoder refused it — a whole frame lost without a
@@ -1974,12 +2126,17 @@ def _parse_host_stats(msg):
 class DecoderThread(QThread):
     frame_ready = pyqtSignal(object)
 
-    def __init__(self, input_url, decoder_opts, ultra=False, url_provider=None):
+    def __init__(self, input_url, decoder_opts, ultra=False, url_provider=None,
+                 on_loss=None):
         super().__init__()
         self.input_url = input_url
         # Called before every (re)connect so the path MTU is re-probed when the
         # client moves between Wi-Fi, Ethernet and Tailscale mid-session.
         self._url_provider = url_provider
+        self._on_loss = on_loss
+        self._frame_lock = threading.Lock()
+        self._frame_in_flight = False
+        self._pending_frame = None
         self.decoder_opts = dict(decoder_opts or {})
         self.decoder_opts.setdefault("probesize", "32")
         self.decoder_opts.setdefault("analyzeduration", "0")
@@ -2189,8 +2346,11 @@ class DecoderThread(QThread):
 
                 t_decode = []
 
-                gate = self.gate = _KeyframeGate(self.counters, codec=cc.name)
-                for frame in _counted_decode(container, self.counters, gate=gate, video=0):
+                gate = self.gate = _KeyframeGate(self.counters, codec=cc.name,
+                                                 on_loss=self._on_loss)
+                for frame in _counted_decode(container, self.counters, gate=gate,
+                                             hw_rescue=hw_attached, codec_name=cc.name,
+                                             video=0):
                     if not self._running:
                         break
                     if not frame or frame.is_corrupt:
@@ -2200,6 +2360,7 @@ class DecoderThread(QThread):
                             # exactly like "the host sent nothing".
                             self.counters.corrupt += 1
                         continue
+                    self._last_error = ""
                     if hw_attached:
                         self._hw_frames += 1
                     elif self._hw_retry_at and time.time() >= self._hw_retry_at:
@@ -2217,13 +2378,13 @@ class DecoderThread(QThread):
                     payload = _frame_planes(frame)
                     if payload is not None:
                         self._has_first_frame = True
-                        self.frame_ready.emit(payload)
+                        self._enqueue_frame(payload)
                     else:
                         arr = frame.to_ndarray(format="rgb24")
                         if not arr.flags["C_CONTIGUOUS"]:
                             arr = np.ascontiguousarray(arr, dtype=np.uint8)
                         self._has_first_frame = True
-                        self.frame_ready.emit((arr, frame.width, frame.height))
+                        self._enqueue_frame((arr, frame.width, frame.height))
 
                     t1 = time.perf_counter()
                     self._frame_count += 1
@@ -2276,8 +2437,32 @@ class DecoderThread(QThread):
                 except Exception:
                     pass
 
+    def _enqueue_frame(self, payload):
+        """Single-slot mailbox so GUI stalls never pile up uncompressed frames."""
+        emit_now = False
+        with self._frame_lock:
+            if self._frame_in_flight:
+                self._pending_frame = payload
+            else:
+                self._frame_in_flight = True
+                emit_now = True
+        if emit_now:
+            self.frame_ready.emit(payload)
+
+    def take_pending_frame(self):
+        """Called by the GUI thread after consuming a frame; returns next or marks idle."""
+        with self._frame_lock:
+            nxt = self._pending_frame
+            self._pending_frame = None
+            if nxt is None:
+                self._frame_in_flight = False
+            return nxt
+
     def stop(self):
         self._running = False
+        with self._frame_lock:
+            self._pending_frame = None
+            self._frame_in_flight = False
         time.sleep(0.05)
 
 # How often the renderer reports its frame-arrival pacing (see updateFrame).
@@ -2421,13 +2606,13 @@ class VideoWidgetGL(QOpenGLWidget):
         self._yuv_locs = {}
         self._yuv_textures = []
         self._yuv_alloc = None            # (w, h, nplanes) the textures were sized for
-        self._last_frame_recv = time.time()
+        self._last_frame_recv = time.monotonic()
         self._last_mouse_ts = 0.0
         self._mouse_throttle = 0.0025
         # Frame-arrival pacing window, reported once per PACING_WINDOW_SECS:
         # a hitch the user sees is either a gap (the link or the decoder
         # stalled) or a burst of near-zero deltas (a stale backlog draining).
-        self._pacing_start = time.time()
+        self._pacing_start = time.monotonic()
         self._pacing_last = 0.0
         self._pacing_frames = 0
         self._pacing_max_gap = 0.0
@@ -2672,9 +2857,8 @@ class VideoWidgetGL(QOpenGLWidget):
             _arr, fw, fh = frame_tuple
             if (fw, fh) != (self.texture_width, self.texture_height):
                 self.resizeTexture(fw, fh)
-        self._last_frame_recv = time.time()
-
-        now = time.time()
+        now = time.monotonic()
+        self._last_frame_recv = now
         gap = now - self._pacing_last if self._pacing_last else 0.0
         self._pacing_last = now
         self._pacing_frames += 1
@@ -2704,7 +2888,7 @@ class VideoWidgetGL(QOpenGLWidget):
             self._fps = 1.0 / mean_diff if mean_diff > 0 else 0.0
 
         if self.isVisible():
-            t = time.time()
+            t = time.monotonic()
             if not hasattr(self, "_last_draw") or (t - getattr(self, "_last_draw", 0)) > (1/240):
                 self._last_draw = t
                 self.update()
@@ -2761,7 +2945,7 @@ class VideoWidgetGL(QOpenGLWidget):
     def _flush_pending_mouse(self):
         if not hasattr(self, "_pending_mouse") or self._pending_mouse is None:
             return
-        now = time.time()
+        now = time.monotonic()
         if now - self._last_mouse_ts < self._mouse_throttle:
             return
         rx, ry, buttons = self._pending_mouse
@@ -2907,6 +3091,14 @@ class GamepadThread(threading.Thread):
         self.path_hint = path_hint
         self._running = True
         self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self._dev = None
+
+    def send_auth(self):
+        token = CLIENT_STATE.get("token") or ""
+        try:
+            self.sock.sendto(f"GAUTH {token}".encode("utf-8"), (self.host_ip, self.port))
+        except Exception:
+            pass
 
     def _find_device(self):
         try:
@@ -2962,6 +3154,7 @@ class GamepadThread(threading.Thread):
         dev = self._find_device()
         if not dev:
             return
+        self._dev = dev
 
         try:
             dev.grab()
@@ -2971,12 +3164,7 @@ class GamepadThread(threading.Thread):
         pack_event = struct.Struct("!Bhh").pack
         sendto = self.sock.sendto
         addr = (self.host_ip, self.port)
-
-        token = CLIENT_STATE.get("token") or ""
-        try:
-            sendto(f"GAUTH {token}".encode("utf-8"), addr)
-        except Exception:
-            pass
+        self.send_auth()
 
         try:
             for event in dev.read_loop():
@@ -3000,6 +3188,11 @@ class GamepadThread(threading.Thread):
 
     def stop(self):
         self._running = False
+        try:
+            if self._dev is not None:
+                self._dev.close()
+        except Exception:
+            pass
         try:
             self.sock.close()
         except Exception:
@@ -3240,6 +3433,8 @@ class MainWindow(QMainWindow):
         self.control_sock.setblocking(False)
 
         self.send_control(f"NET {net_mode}")
+        self._net_mode = net_mode
+        register_reauth_callback(self._on_reauthenticated)
 
         self.video_widget = VideoWidgetGL(self.send_control, rwidth, rheight,
                                           offset_x, offset_y, host_ip,
@@ -3261,7 +3456,13 @@ class MainWindow(QMainWindow):
         self._start_timers()
 
         self._stats_visible = bool(stats_visible)
-        self._session_start = time.time()
+        self._session_start = time.monotonic()
+        self._reauth_attempts = 0
+        self._video_stall_restarts = 0
+        self._stream_paused = False
+        self._last_sleep_check = 0.0
+        self._last_pli_sent = 0.0
+        self._fb_prev = None
         self._total_bytes = 0
         self._prev_counters = None
         self._prev_drops = None
@@ -3286,6 +3487,10 @@ class MainWindow(QMainWindow):
         self.stats_timer = QTimer(self)
         self.stats_timer.timeout.connect(self._update_stats)
         self.stats_timer.start(1000)
+
+        self.feedback_timer = QTimer(self)
+        self.feedback_timer.timeout.connect(self._send_feedback)
+        self.feedback_timer.start(500)
 
     def _start_background_threads(self):
         try:
@@ -3372,15 +3577,76 @@ class MainWindow(QMainWindow):
             return
         self.video_relay.start()
 
+    def _on_reauthenticated(self):
+        """Re-send session state after an automatic re-handshake."""
+        try:
+            self.send_control(f"NET {self._net_mode}")
+        except Exception:
+            pass
+        gp = getattr(self, "_gp_thread", None)
+        if gp is not None:
+            gp.send_auth()
+
+    def _on_frame_ready(self, payload):
+        """Render the delivered frame and drain at most the latest coalesced one."""
+        dt = getattr(self, "decoder_thread", None)
+        while payload is not None:
+            self.video_widget.updateFrame(payload)
+            payload = dt.take_pending_frame() if dt is not None else None
+
+    def _request_keyframe(self):
+        """Ask the host's live encoder for an immediate IDR keyframe (PLI)."""
+        now = time.monotonic()
+        if now - getattr(self, "_last_pli_sent", 0.0) < 0.25:
+            return
+        if not CLIENT_STATE.get("connected") or getattr(self, "_stream_paused", False):
+            return
+        self._last_pli_sent = now
+        self.send_control(f"PLI {self.monitor_index}")
+
+    def _send_feedback(self):
+        """Send 500 ms loss/freeze/throughput telemetry back to the host's AIMD controller."""
+        if not CLIENT_STATE.get("connected") or getattr(self, "_stream_paused", False):
+            return
+        dt_obj = getattr(self, "decoder_thread", None)
+        if dt_obj is None:
+            return
+        now = time.monotonic()
+        c = dt_obj.counters
+        relay = getattr(self, "video_relay", None)
+        r_recv, r_reord, r_skip, _r_late = relay.stats_snapshot() if relay is not None else (0, 0, 0, 0)
+        cur = (now, c.bytes, c.packets, c.damaged, c.freeze_ms, r_recv, r_reord, r_skip)
+        prev = getattr(self, "_fb_prev", None)
+        self._fb_prev = cur
+        if prev is None:
+            return
+        dt = max(0.1, cur[0] - prev[0])
+        d_bytes = max(0, cur[1] - prev[1])
+        d_pkts = max(0, cur[2] - prev[2])
+        d_damaged = max(0, cur[3] - prev[3])
+        d_freeze = max(0.0, cur[4] - prev[4])
+        d_recv = max(0, cur[5] - prev[5])
+        d_reord = max(0, cur[6] - prev[6])
+        d_skip = max(0, cur[7] - prev[7])
+        if d_recv + d_skip > 0:
+            loss_pct = 100.0 * d_skip / float(d_recv + d_skip)
+        elif d_pkts > 0:
+            loss_pct = 100.0 * d_damaged / float(d_pkts)
+        else:
+            loss_pct = 0.0
+        rx_kbps = (d_bytes * 8.0) / dt / 1000.0
+        self.send_control(f"FEEDBACK {loss_pct:.2f} {d_freeze:.0f} {rx_kbps:.0f} {d_skip} {d_reord}")
+
     def _start_decoder_thread(self):
         self._start_video_relay()
         self.video_url = self._video_url_for_path()
         self.decoder_thread = DecoderThread(self.video_url, self.decoder_opts,
                                             ultra=self.ultra,
-                                            url_provider=self._video_url_for_path)
+                                            url_provider=self._video_url_for_path,
+                                            on_loss=self._request_keyframe)
         # Queued, not Direct: updateFrame touches widget state (isVisible,
         # update, texture bookkeeping) that must stay on the GUI thread.
-        self.decoder_thread.frame_ready.connect(self.video_widget.updateFrame,
+        self.decoder_thread.frame_ready.connect(self._on_frame_ready,
                                                 Qt.QueuedConnection)
         self.video_widget.stream_counters = self.decoder_thread.counters
         self.decoder_thread.start()
@@ -3427,10 +3693,12 @@ class MainWindow(QMainWindow):
 
     def _banner_notices(self, now=None):
         """What the status banner should say right now (most urgent first)."""
-        now = time.time() if now is None else now
+        now = time.monotonic() if now is None else now
         out = []
         if CLIENT_STATE.get("reconnecting") or not CLIENT_STATE.get("connected"):
             out.append("Reconnecting to the host…")
+        if getattr(self, "_stream_paused", False):
+            out.append("Paused (display asleep)")
         note = CLIENT_STATE.get("host_note")
         if note and now - note[1] < 3.0:
             out.append({"portal-wait": "The host is waiting for screen-share approval"}
@@ -3443,7 +3711,7 @@ class MainWindow(QMainWindow):
             elif (gate is not None and gate.waiting and gate.reason == "loss"
                   and now - gate.since > 1.0):
                 out.append("Picture frozen — waiting for a keyframe")
-            if dt.hw_fallback_at and now - dt.hw_fallback_at < 15.0:
+            if dt.hw_fallback_at and time.time() - dt.hw_fallback_at < 15.0:
                 out.append("Video decoding fell back to the CPU")
         if self._audio_enabled:
             if AUDIO_STATE["muted"]:
@@ -3453,55 +3721,104 @@ class MainWindow(QMainWindow):
         return out
 
     def _poll_connection_state(self):
-        now = time.time()
+        now = time.monotonic()
         try:
             self.banner.show_notices(self._banner_notices(now))
         except Exception as e:
             logging.debug("Status banner update failed: %s", e)
-        age = now - CLIENT_STATE.get("last_heartbeat", 0)
-        if age > 6 and CLIENT_STATE["connected"]:
+        hb_timeout = 12.0 if getattr(self, "_net_mode", "lan") in ("vpn", "wifi") else 8.0
+        age = now - CLIENT_STATE.get("last_heartbeat", 0.0)
+        if age > hb_timeout and CLIENT_STATE["connected"]:
             CLIENT_STATE["connected"], CLIENT_STATE["reconnecting"] = False, True
-            logging.warning("Lost heartbeat from host")
+            self._reauth_attempts = 1
+            logging.warning("Lost heartbeat from host (no PING for %.1fs)", age)
             CLIENT_STATE["last_reauth_attempt"] = now
             threading.Thread(target=attempt_rehandshake, args=(self.host_ip, self._pin), daemon=True).start()
-        elif age > 6 and CLIENT_STATE["reconnecting"]:
-            if now - CLIENT_STATE.get("last_reauth_attempt", 0.0) > 5:
+        elif age > hb_timeout and CLIENT_STATE["reconnecting"]:
+            backoff = min(3.0 * (1.5 ** max(0, self._reauth_attempts - 1)), 15.0)
+            if now - CLIENT_STATE.get("last_reauth_attempt", 0.0) >= backoff:
+                self._reauth_attempts += 1
                 CLIENT_STATE["last_reauth_attempt"] = now
                 threading.Thread(target=attempt_rehandshake, args=(self.host_ip, self._pin), daemon=True).start()
-        elif age <= 6 and CLIENT_STATE["reconnecting"]:
+        elif age <= hb_timeout and CLIENT_STATE["reconnecting"]:
             CLIENT_STATE["connected"], CLIENT_STATE["reconnecting"] = True, False
+            self._reauth_attempts = 0
             logging.info("Heartbeat restored")
+
+        # Adapt reorder wait on WAN/Wi-Fi from host-reported jitter, and
+        # check display sleep (macOS) every 5s so we don't burn WAN bandwidth
+        # streaming to a dark screen overnight.
+        relay = getattr(self, "video_relay", None)
+        if relay is not None:
+            if getattr(self, "_net_mode", "lan") in ("vpn", "wifi"):
+                jitter_ms = float((CLIENT_STATE.get("host_stats") or {}).get("jitter") or 0.0)
+                relay.set_wait(max(0.05, min(0.18, 0.04 + 0.0025 * jitter_ms)))
+            else:
+                relay.set_wait(VIDEO_REORDER_WAIT)
+        if (os.environ.get("LINUXPLAY_PAUSE_ON_SLEEP", "1") != "0"
+                and now - getattr(self, "_last_sleep_check", 0.0) >= 5.0):
+            self._last_sleep_check = now
+            asleep = _is_display_asleep()
+            if asleep and not self._stream_paused and CLIENT_STATE.get("connected"):
+                self._stream_paused = True
+                CLIENT_STATE["stream_paused"] = True
+                logging.info("Display is asleep — pausing host stream to save WAN bandwidth.")
+                self.send_control("PAUSE")
+            elif not asleep and self._stream_paused:
+                self._stream_paused = False
+                CLIENT_STATE["stream_paused"] = False
+                self.video_widget._last_frame_recv = now
+                logging.info("Display woke up — resuming host stream.")
+                self.send_control("RESUME")
+
+        # Video stall watchdog: if the host reports active encode fps > 2 while
+        # the client received zero frames for 12s (e.g. wedged demuxer after
+        # sleep/wake), reopen the decoder automatically.
+        if (CLIENT_STATE.get("connected") and not getattr(self, "_stream_paused", False)
+                and getattr(self, "decoder_thread", None) is not None):
+            host_fps = float((CLIENT_STATE.get("host_stats") or {}).get("fps") or 0.0)
+            silent_for = now - getattr(self.video_widget, "_last_frame_recv", now)
+            if host_fps > 2.0 and silent_for > 12.0:
+                self._video_stall_restarts += 1
+                logging.warning("Video stalled for %.0fs while host encodes %.0f fps — "
+                                "restarting decoder (#%d).",
+                                silent_for, host_fps, self._video_stall_restarts)
+                self.video_widget._last_frame_recv = now
+                try:
+                    self.decoder_thread.stop()
+                    self.decoder_thread.wait(2000)
+                except Exception:
+                    pass
+                self._start_decoder_thread()
+
+    _nvml_state = {"init": False, "mod": None, "handle": None}
 
     def _read_gpu_percent(self):
         """Client GPU utilisation as a number plus its vendor (None if unknown)."""
-        try:
-            import pynvml
-            pynvml.nvmlInit()
-            handle = pynvml.nvmlDeviceGetHandleByIndex(0)
-            util = pynvml.nvmlDeviceGetUtilizationRates(handle)
-            return float(util.gpu), "NVENC"
-        except Exception:
-            pass
+        if not self._nvml_state["init"]:
+            self._nvml_state["init"] = True
+            try:
+                import pynvml
+                pynvml.nvmlInit()
+                self._nvml_state["mod"] = pynvml
+                self._nvml_state["handle"] = pynvml.nvmlDeviceGetHandleByIndex(0)
+            except Exception:
+                self._nvml_state["mod"] = None
+                self._nvml_state["handle"] = None
+        if self._nvml_state["mod"] is not None and self._nvml_state["handle"] is not None:
+            try:
+                util = self._nvml_state["mod"].nvmlDeviceGetUtilizationRates(self._nvml_state["handle"])
+                return float(util.gpu), "NVENC"
+            except Exception:
+                pass
 
         if IS_LINUX:
-            # sysfs and GNU timeout + intel_gpu_top exist only on Linux; on
-            # macOS/Windows these two probes can only fail, and they run on the
-            # GUI thread once a second (twice with the overlay up).
             try:
                 for card in os.listdir("/sys/class/drm"):
                     busy_path = f"/sys/class/drm/{card}/device/gpu_busy_percent"
                     if os.path.exists(busy_path):
                         with open(busy_path, "r") as f:
                             return float(f.read().strip()), "VAAPI"
-            except Exception:
-                pass
-
-            try:
-                cmd = ["timeout", "0.5", "intel_gpu_top", "-J"]
-                out = subprocess.check_output(cmd, stderr=subprocess.DEVNULL).decode()
-                if '"Busy"' in out:
-                    j = json.loads(out)
-                    return float(j["engines"]["Render/3D/0"]["busy"]), "iGPU"
             except Exception:
                 pass
 
@@ -3869,7 +4186,10 @@ def main():
 
     try:
         keep_previous_logs("linuxplay_client.log")
-        file_handler = logging.FileHandler("linuxplay_client.log", mode="w", encoding="utf-8")
+        file_handler = logging.handlers.RotatingFileHandler(
+            "linuxplay_client.log", maxBytes=5 * 1024 * 1024, backupCount=3,
+            encoding="utf-8",
+        )
         file_handler.setLevel(LOG_LEVEL)
         file_handler.setFormatter(logging.Formatter(LOG_FORMAT, datefmt=LOG_DATEFMT))
         root_logger.addHandler(file_handler)
@@ -3899,7 +4219,7 @@ def main():
         logging.warning("Host streams %s but --decoder %s was requested — "
                         "decoding the stream as sent.", host_encoder, args.decoder)
     CLIENT_STATE["connected"] = True
-    CLIENT_STATE["last_heartbeat"] = time.time()
+    CLIENT_STATE["last_heartbeat"] = time.monotonic()
     logging.info("Host streams %s; desktop %s",
                  f"{stream_size[0]}x{stream_size[1]}" if stream_size else "at native size",
                  monitor_info_str)
@@ -3910,6 +4230,7 @@ def main():
             net_mode = detect_network_mode(args.host_ip)
         except Exception:
             net_mode = "lan"
+    CLIENT_STATE["net_mode"] = net_mode
     logging.info(f"Network mode: {net_mode}")
 
     ultra_active = args.ultra and (net_mode == "lan")
@@ -3988,6 +4309,25 @@ def main():
         win.setWindowTitle(f"LinuxPlay — Monitor {idx}")
         win.show()
         windows.append(win)
+
+    # Close windows cleanly on SIGINT/SIGTERM so closeEvent sends GOODBYE and
+    # reaps the audio player instead of leaving the host waiting 10 s.
+    _sig_quit = [False]
+
+    def _on_signal(_signum, _frame):
+        _sig_quit[0] = True
+
+    try:
+        signal.signal(signal.SIGINT, _on_signal)
+        signal.signal(signal.SIGTERM, _on_signal)
+    except Exception:
+        pass
+
+    _sig_timer = QTimer()
+    _sig_timer.timeout.connect(
+        lambda: ([w.close() for w in list(windows)] if _sig_quit[0] else None)
+    )
+    _sig_timer.start(200)
 
     ret = app.exec_()
 

@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 import os
+import errno
 import subprocess
 import argparse
 import collections
@@ -28,6 +29,21 @@ try:
     import hostlock
 except Exception:              # pragma: no cover - the host runs without it
     hostlock = None
+
+try:
+    import gst_encoder
+except Exception:
+    gst_encoder = None
+
+try:
+    import adaptive as adaptive_mod
+except Exception:
+    adaptive_mod = None
+
+try:
+    import netprobe
+except Exception:
+    netprobe = None
 
 from PyQt5.QtWidgets import (
     QApplication, QWidget, QVBoxLayout, QPlainTextEdit, QPushButton, QLabel, QHBoxLayout,
@@ -75,7 +91,7 @@ HANDSHAKE_MSG_MAX = 65536
 
 # How long the handshake reader waits for the rest of a message before calling
 # it complete (TCP may split a ~1.7 KB proof or a two-line PIN request).
-HANDSHAKE_TAIL_GRACE = 0.5
+HANDSHAKE_TAIL_GRACE = 1.5
 
 # A failing encoder is restarted with backoff instead of stopping the host.
 STREAM_MAX_RESTARTS = 5
@@ -477,6 +493,8 @@ class HostState:
         # inside start_streams_for_current_client() holding this lock across a
         # portal dialog — a plain Lock would self-deadlock there.
         self.video_thread_lock = threading.RLock()
+        self.portal_lock = threading.Lock()
+        self.stats_lock = threading.Lock()
         self.clipboard_lock = threading.Lock()
         self.handshake_sock = None
         self.control_sock = None
@@ -489,6 +507,7 @@ class HostState:
         self.monitors = []
         self.shutdown_lock = threading.Lock()
         self.shutdown_reason = None
+        self.clean_shutdown = False
         self.net_mode = "lan"
         self.starting_streams = False
         self.gamepad_thread = None
@@ -515,6 +534,15 @@ class HostState:
         self.video_transport = "udp"   # "rtp": numbered datagrams the client reorders
         self.portal_stale = False      # a capture stream gave up: renegotiate the share
         self.portal_gpu_failed = False  # the GPU feeder failed once: CPU feeder from now on
+        self.portal_gpu_failed_at = 0.0
+        self.gst_encoder_failed = False
+        self.gst_encoder_failed_at = 0.0
+        self.stream_paused = False     # client display asleep: pause capture/encoding
+        self.adaptive_ctrl = None      # AdaptiveController when --adaptive + live encoder
+        self.live_target_kbps = 0
+        self.live_target_fps = 0
+        self.last_pli_ts = 0.0
+        self.probe_last_ts = {}    # peer_ip -> monotonic ts (rate-limit PROBE)
 
 host_state = HostState()
 HOST_ARGS = None
@@ -583,19 +611,23 @@ def _vaapi_fmt_for_pix_fmt(pix_fmt: str, codec: str) -> str:
     logging.warning("Unrecognized pix_fmt '%s' — falling back to 'nv12'.", pf)
     return "nv12"
 
-def trigger_shutdown(reason: str):
+def trigger_shutdown(reason: str, clean: bool = False):
     with host_state.shutdown_lock:
         if host_state.should_terminate:
             return
         host_state.should_terminate = True
         host_state.shutdown_reason = reason
-        logging.critical("FATAL/STOP: %s -- stopping all streams and listeners.", reason)
+        host_state.clean_shutdown = bool(clean)
+        log_fn = logging.info if clean else logging.critical
+        log_fn("%s: %s -- stopping all streams and listeners.",
+               "STOP" if clean else "FATAL/STOP", reason)
 
         for s in (
             host_state.handshake_sock,
             host_state.control_sock,
             host_state.clipboard_listener_sock,
             host_state.file_upload_sock,
+            host_state.heartbeat_sock,
         ):
             try:
                 if s:
@@ -650,6 +682,7 @@ def stop_all(lock_timeout=None):
         host_state.control_sock,
         host_state.clipboard_listener_sock,
         host_state.file_upload_sock,
+        host_state.heartbeat_sock,
     ):
         try:
             if s:
@@ -691,7 +724,7 @@ def stop_streams_only():
             host_state.audio_thread = None
 
         host_state.starting_streams = False
-        host_state.last_disconnect_ts = time.time()
+        host_state.last_disconnect_ts = time.monotonic()
         logging.info("All streams stopped and cooldown set.")
 
 def end_session(reason: str) -> bool:
@@ -713,18 +746,28 @@ def end_session(reason: str) -> bool:
         host_state.session_token = None
         host_state.session_cert_fp = None
         host_state.starting_streams = False
+        host_state.last_rtt_ms = 0.0
+        host_state.last_jitter_ms = 0.0
+        host_state.net_mode = "lan"
+        host_state.streams_net_mode = None
+        host_state.stream_paused = False
+        host_state.adaptive_ctrl = None
+        host_state.live_target_kbps = 0
+        host_state.live_target_fps = 0
         host_state.session_epoch += 1
+        epoch = host_state.session_epoch
     logging.info("Session with %s ended (%s).", peer, reason)
     if host_state.audio_thread is not None or host_state.audio_stats["sources"]:
         logging.info(_audio_report())
-    stop_streams_only()
+    if host_state.session_epoch == epoch:
+        stop_streams_only()
     set_status("Client disconnected — waiting for connection…")
     pin_rotate_if_needed(force=True)
     logging.info("[AUTH] Client disconnected — PIN rotation resumed.")
     return True
 
 def cleanup():
-    stop_all()
+    stop_all(lock_timeout=SIGNAL_STOP_LOCK_TIMEOUT)
 atexit.register(cleanup)
 
 def _pin_lockout_remaining(peer_ip: str) -> float:
@@ -786,8 +829,11 @@ def pin_rotate_if_needed(force=False):
 
 def pin_manager_thread():
     while not host_state.should_terminate:
-        if not host_state.session_active:
-            pin_rotate_if_needed()
+        try:
+            if not host_state.session_active:
+                pin_rotate_if_needed()
+        except Exception as e:
+            _warn_throttled("pin-manager", f"PIN manager error: {e}")
         time.sleep(1)
 
 def has_nvidia():
@@ -883,8 +929,13 @@ def _windowed_rates(store, now=None):
     the progress counters' deltas, and decay to 0 when no frames are coming
     (a static desktop) instead of repeating the last figure.
     """
-    now = time.time() if now is None else now
+    now = time.monotonic() if now is None else now
     hist = store.get("_hist")
+    if not hist:
+        return None
+    if isinstance(hist, collections.deque):
+        with host_state.stats_lock:
+            hist = list(hist)
     if not hist:
         return None
     t_last, f_last, b_last = hist[-1]
@@ -987,14 +1038,15 @@ class _RepeatGate:
 
 def _progress_sample(store: dict, now=None):
     """End of one -progress block: remember (time, frames, bytes) for rates."""
-    frame, size = store.get("frame"), store.get("total_size")
-    if not isinstance(frame, float) or not isinstance(size, float):
-        return
-    now = time.time() if now is None else now
-    hist = store.setdefault("_hist", collections.deque(maxlen=80))
-    if hist and frame < hist[-1][1]:
-        hist.clear()                      # a restarted encoder counts from zero
-    hist.append((now, frame, size + store.get("total_banked", 0.0)))
+    with host_state.stats_lock:
+        frame, size = store.get("frame"), store.get("total_size")
+        if not isinstance(frame, float) or not isinstance(size, float):
+            return
+        now = time.monotonic() if now is None else now
+        hist = store.setdefault("_hist", collections.deque(maxlen=80))
+        if hist and frame < hist[-1][1]:
+            hist.clear()                      # a restarted encoder counts from zero
+        hist.append((now, frame, size + store.get("total_banked", 0.0)))
 
 def _progress_update(store: dict, line: str) -> bool:
     """Fold one ffmpeg -progress line into store. Returns True if it was progress."""
@@ -1007,24 +1059,27 @@ def _progress_update(store: dict, line: str) -> bool:
         return False
     val = val.strip()
     if key == "bitrate":
-        store["bitrate"] = val
-        try:
-            store["bitrate_kbps"] = float(val.split("k", 1)[0])
-        except Exception:
-            pass
+        with host_state.stats_lock:
+            store["bitrate"] = val
+            try:
+                store["bitrate_kbps"] = float(val.split("k", 1)[0])
+            except Exception:
+                pass
         return True
     try:
         num = float(val)
     except Exception:
-        store[key] = val
+        with host_state.stats_lock:
+            store[key] = val
         return True
-    if key == "total_size":
-        # A restarted encoder counts from zero again: bank what the last
-        # one sent so session totals survive restarts.
-        prev = store.get("total_size")
-        if isinstance(prev, float) and num < prev:
-            store["total_banked"] = store.get("total_banked", 0.0) + prev
-    store[key] = num
+    with host_state.stats_lock:
+        if key == "total_size":
+            # A restarted encoder counts from zero again: bank what the last
+            # one sent so session totals survive restarts.
+            prev = store.get("total_size")
+            if isinstance(prev, float) and num < prev:
+                store["total_banked"] = store.get("total_banked", 0.0) + prev
+        store[key] = num
     if key == "fps":
         try:
             host_state.current_fps = float(val)
@@ -1035,13 +1090,17 @@ def _progress_update(store: dict, line: str) -> bool:
 def _video_encoder_stats() -> dict:
     """Latest ffmpeg -progress numbers for the lowest-indexed video stream."""
     try:
-        names = [n for n in (host_state.encoder_stats or {})
-                 if str(n).lower().startswith("video")]
-        if names:
-            best = sorted(names, key=lambda n: str(n))[0]
-            stats = dict(host_state.encoder_stats.get(best) or {})
-            stats["stream"] = str(best)
-            return stats
+        with host_state.stats_lock:
+            names = [n for n in (host_state.encoder_stats or {})
+                     if str(n).lower().startswith("video")]
+            if names:
+                best = sorted(names, key=lambda n: str(n))[0]
+                raw = host_state.encoder_stats.get(best) or {}
+                stats = dict(raw)
+                if "_hist" in raw:
+                    stats["_hist"] = list(raw["_hist"])
+                stats["stream"] = str(best)
+                return stats
     except Exception:
         pass
     return {}
@@ -1068,6 +1127,10 @@ class StreamThread(threading.Thread):
         # seqrelay between the encoder and the client (RTP video): started
         # first, and its death restarts the stream like the encoder's would.
         self.relay_cmd = relay_cmd
+        self.interactive_stdin = bool(
+            cmd and any("gst_encoder.py" in str(a) for a in cmd)
+        )
+        self._stdin_lock = threading.Lock()
         self.relay = None
         # Called before every (re)start when given: a restart must capture
         # what is current (the default sink may have moved), not replay a
@@ -1097,6 +1160,14 @@ class StreamThread(threading.Thread):
                     proc.wait(timeout=0.2)          # reap an already-dead child
             except Exception:
                 pass
+            for pipe in (getattr(proc, "stdin", None),
+                         getattr(proc, "stdout", None),
+                         getattr(proc, "stderr", None)):
+                if pipe is not None:
+                    try:
+                        pipe.close()
+                    except Exception:
+                        pass
 
     def _start_children(self) -> bool:
         # Never inherit an older encoder or feeder: it would keep encoding to
@@ -1114,6 +1185,7 @@ class StreamThread(threading.Thread):
                     stdout=subprocess.DEVNULL,
                     stderr=subprocess.PIPE,
                     universal_newlines=True,
+                    env=_video_relay_env(),
                 )
             except Exception as e:
                 logging.error("%s relay failed to start: %s", self.name, e)
@@ -1129,16 +1201,25 @@ class StreamThread(threading.Thread):
                 )
             except Exception as e:
                 logging.error("%s feeder failed to start: %s", self.name, e)
+                self._kill_children()
                 self.feeder = None
+                self.relay = None
                 return False
         try:
+            proc_stdin = (self.feeder.stdout if self.feeder
+                          else (subprocess.PIPE if self.interactive_stdin else None))
             self.process = subprocess.Popen(
                 self.cmd,
-                stdin=(self.feeder.stdout if self.feeder else None),
+                stdin=proc_stdin,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.PIPE,
                 universal_newlines=True
             )
+            if self.feeder and self.feeder.stdout:
+                try:
+                    self.feeder.stdout.close()
+                except Exception:
+                    pass
         except Exception as e:
             logging.error("%s failed to start: %s", self.name, e)
             self._kill_children()
@@ -1172,7 +1253,43 @@ class StreamThread(threading.Thread):
         self._stderr_tail = []
         threading.Thread(target=self._drain_stderr, args=(self.process,),
                          name=f"{self.name}-stderr", daemon=True).start()
+        if self.relay and self.relay.stderr:
+            self._relay_stderr_tail = []
+            threading.Thread(target=self._drain_relay_stderr, args=(self.relay,),
+                             name=f"{self.name}-relay-stderr", daemon=True).start()
         return True
+
+    def send_control(self, payload: dict) -> bool:
+        """Send a JSON control command to a live encoder helper (gst_encoder.py)."""
+        if not self.interactive_stdin:
+            return False
+        proc = self.process
+        if proc is None or proc.poll() is not None or proc.stdin is None:
+            return False
+        try:
+            line = json.dumps(payload, separators=(",", ":")) + "\n"
+            with self._stdin_lock:
+                proc.stdin.write(line)
+                proc.stdin.flush()
+            return True
+        except Exception:
+            return False
+
+    def _drain_relay_stderr(self, proc):
+        """Drain relay stderr so a verbose relay can never fill the 64 KB pipe."""
+        try:
+            for raw in iter(proc.stderr.readline, ""):
+                line = raw.strip()
+                if not line:
+                    continue
+                tail = getattr(self, "_relay_stderr_tail", None)
+                if tail is None:
+                    tail = self._relay_stderr_tail = []
+                tail.append(line)
+                if len(tail) > 25:
+                    del tail[0]
+        except Exception:
+            pass
 
     def _drain_stderr(self, proc):
         """Read the encoder's stderr continuously.
@@ -1242,9 +1359,15 @@ class StreamThread(threading.Thread):
             rret = self.relay.poll() if self.relay else None
             if rret is not None:
                 try:
-                    _, rerr = self.relay.communicate(timeout=0.5)
+                    self.relay.wait(timeout=0.5)
                 except Exception:
-                    rerr = ""
+                    pass
+                rerr = "\n".join(getattr(self, "_relay_stderr_tail", None) or [])
+                if not rerr:
+                    try:
+                        _, rerr = self.relay.communicate(timeout=0.5)
+                    except Exception:
+                        rerr = ""
                 return rret, "relay: " + (rerr or "(no output)")
             time.sleep(0.2)
         return None, ""
@@ -1263,8 +1386,8 @@ class StreamThread(threading.Thread):
                 # The portal share itself may be gone (a stop-sharing click,
                 # KWin or the portal restarting): the next start asks again.
                 host_state.portal_stale = True
-        if host_state.audio_thread is self:
-            host_state.audio_thread = None
+            if host_state.audio_thread is self:
+                host_state.audio_thread = None
 
     def _refresh_cmd(self):
         if self.cmd_factory is None:
@@ -1294,12 +1417,12 @@ class StreamThread(threading.Thread):
         while self._running and not host_state.should_terminate:
             if failures:
                 self._refresh_cmd()
-            started = time.time()
+            started = time.monotonic()
             if self._start_children():
                 ret, err = self._wait_for_exit()
                 if not self._running or host_state.should_terminate:
                     break
-                if time.time() - started >= STREAM_HEALTHY_SECS:
+                if time.monotonic() - started >= STREAM_HEALTHY_SECS:
                     failures = 0
                 if ret == 0:
                     logging.error("%s stopped unexpectedly (exit 0).", self.name)
@@ -1309,12 +1432,20 @@ class StreamThread(threading.Thread):
             else:
                 logging.error("%s could not be started.", self.name)
 
-            if self.fallback and time.time() - started < STREAM_HEALTHY_SECS:
-                logging.warning("%s: the GPU feeder failed before the stream ran healthy — "
-                                "using the CPU feeder from now on.", self.name)
+            if self.fallback and time.monotonic() - started < STREAM_HEALTHY_SECS:
+                if self.interactive_stdin:
+                    logging.warning("%s: the live GStreamer VAAPI encoder failed early — "
+                                    "falling back to the ffmpeg pipeline.", self.name)
+                    self.interactive_stdin = False
+                    host_state.gst_encoder_failed = True
+                    host_state.gst_encoder_failed_at = time.monotonic()
+                else:
+                    logging.warning("%s: the GPU feeder failed before the stream ran healthy — "
+                                    "using the CPU feeder from now on.", self.name)
+                    host_state.portal_gpu_failed = True
+                    host_state.portal_gpu_failed_at = time.monotonic()
                 self.cmd, self.feeder_cmd = self.fallback
                 self.fallback = None
-                host_state.portal_gpu_failed = True
 
             failures += 1
             host_state.stream_restarts[self.name] = host_state.stream_restarts.get(self.name, 0) + 1
@@ -1336,27 +1467,7 @@ class StreamThread(threading.Thread):
 
     def stop(self):
         self._running = False
-        try:
-            if self.process and self.process.poll() is None:
-                self.process.terminate()
-                try:
-                    self.process.wait(timeout=1.5)
-                except subprocess.TimeoutExpired:
-                    self.process.kill()
-        except Exception:
-            pass
-        for side in (self.feeder, self.relay):
-            if not side:
-                continue
-            try:
-                if side.poll() is None:
-                    side.terminate()
-                    try:
-                        side.wait(timeout=1.5)
-                    except subprocess.TimeoutExpired:
-                        side.kill()
-            except Exception:
-                pass
+        self._kill_children()
 
 def _detect_monitors_xrandr():
     try:
@@ -1556,6 +1667,19 @@ def _video_relay_cmd(video_port):
     return [sys.executable, os.path.join(here, "seqrelay.py"), "send",
             str(VIDEO_RELAY_PORT + (video_port - UDP_VIDEO_PORT)),
             str(host_state.client_ip), str(video_port)]
+
+
+def _video_relay_env():
+    """Environment for seqrelay.py: enables IDR packet pacing on WAN/tunneled links."""
+    ip = str(host_state.client_ip or "")
+    wan = host_state.net_mode in ("wifi", "vpn") or (ip and _path_mtu(ip) < 1500)
+    if not (wan and os.environ.get("LINUXPLAY_PACE", "1") != "0"):
+        return None
+    bits = _parse_bitrate_bits(str(host_state.current_bitrate or ""))
+    pace_kbps = max(4000, int(bits // 1000)) if bits > 0 else 25000
+    env = dict(os.environ)
+    env["LINUXPLAY_PACE_KBPS"] = str(pace_kbps)
+    return env
 
 def _best_ts_pkt_size(mtu_guess: int, ipv6: bool) -> int:
     if mtu_guess <= 0:
@@ -2370,7 +2494,7 @@ def _audio_watch():
     Moves to the new default sink when it changes (auto mode), and says so
     when a pinned source disappears. Called from the session manager.
     """
-    now = time.time()
+    now = time.monotonic()
     if now - host_state.audio_watch_ts < AUDIO_WATCH_SECS:
         return
     host_state.audio_watch_ts = now
@@ -2413,9 +2537,12 @@ def _audio_watch():
 
 def build_audio_cmd():
     opus_app = os.environ.get("LP_OPUS_APP", "voip")
-    opus_fd  = os.environ.get("LP_OPUS_FD", "10")
-
     net_mode = getattr(host_state, "net_mode", "lan")
+    # 20 ms frames on explicit wifi/vpn halve audio packet rate on WAN unless
+    # LP_OPUS_FD was set explicitly.
+    default_fd = "20" if net_mode in ("wifi", "vpn") else "10"
+    opus_fd  = os.environ.get("LP_OPUS_FD", default_fd)
+
     aud_pkt = _udp_ts_pkt_size(str(host_state.client_ip))
     tunneled = _path_mtu(str(host_state.client_ip)) < 1500
     aud_buf = "4194304" if (net_mode in ("wifi", "vpn") or tunneled) else "1048576"
@@ -2483,6 +2610,8 @@ def build_audio_cmd():
         "-b:a", "384k" if channels > 2 else "128k",
         "-application", opus_app,
         "-frame_duration", opus_fd,
+        "-fec", "1",
+        "-packet_loss", "10",
     ]
 
     out = [
@@ -2852,10 +2981,17 @@ def _recv_handshake_msg(conn, want_tokens=2, max_bytes=HANDSHAKE_MSG_MAX, max_se
     buf = b""
     deadline = time.monotonic() + max_secs
     while len(buf) < max_bytes and time.monotonic() < deadline:
-        grace = min(deadline - time.monotonic(), HANDSHAKE_TAIL_GRACE)
         has_newline = b"\n" in buf
         enough_fields = bool(want_tokens) and len(buf.split()) >= want_tokens
-        if not select.select([conn], [], [], grace)[0]:
+        # A newline-terminated proof (CERT ... SIG ...\n) is already complete;
+        # no need to burn HANDSHAKE_TAIL_GRACE waiting for more bytes.
+        # Multi-line PIN+KEYREQ starts with "HELLO <pin>\n" and may still have
+        # "KEYREQ <b64>\n" in the next TCP segment, so wait for quiet only when
+        # want_tokens < 4 or no trailing newline yet.
+        if want_tokens >= 4 and enough_fields and buf.endswith(b"\n"):
+            break
+        grace = min(deadline - time.monotonic(), HANDSHAKE_TAIL_GRACE)
+        if not select.select([conn], [], [], max(0.0, grace))[0]:
             if has_newline or enough_fields:
                 break          # complete-looking and the peer has gone quiet
             continue           # nothing yet: keep waiting until the deadline
@@ -2905,16 +3041,28 @@ def _begin_session_locked(peer_ip, encoder_str, cert_fp=None, caps=frozenset()):
     host_state.authed_client_ip = peer_ip
     host_state.session_cert_fp = cert_fp
     host_state.pin_expiry = 0
-    host_state.last_pong_ts = time.time()
+    host_state.last_pong_ts = time.monotonic()
     host_state.session_token = token
     host_state.client_ip = peer_ip
     host_state.session_epoch += 1
     host_state.closed_monitors = set()
+    host_state.audio_source = None
+    host_state.last_rtt_ms = 0.0
+    host_state.last_jitter_ms = 0.0
+    host_state.stream_paused = False
+    host_state.adaptive_ctrl = None
+    host_state.live_target_kbps = 0
+    host_state.live_target_fps = 0
+    if host_state.portal_gpu_failed and (time.monotonic() - host_state.portal_gpu_failed_at) > 600.0:
+        host_state.portal_gpu_failed = False
+    if host_state.gst_encoder_failed and (time.monotonic() - host_state.gst_encoder_failed_at) > 600.0:
+        host_state.gst_encoder_failed = False
     host_state.audio_stats = _new_audio_stats()
     host_state.stream_restarts = {}
     # Per-session encoder numbers: the report's byte totals and the STATS
     # rate history must not carry over from the previous client.
-    host_state.encoder_stats = {}
+    with host_state.stats_lock:
+        host_state.encoder_stats = {}
     stream = _stream_payload()
     stream_line = f"\nSTREAM {stream}" if stream else ""
     if host_state.video_transport == "rtp":
@@ -2949,7 +3097,7 @@ def _handle_certfp_handshake(conn, peer_ip, fp_hex, encoder_str, caps=frozenset(
 
     nonce = secrets.token_bytes(32)
     try:
-        conn.sendall(b"CHALLENGE " + nonce.hex().encode("utf-8"))
+        conn.sendall(b"CHALLENGE " + nonce.hex().encode("utf-8") + b"\n")
         resp = _recv_handshake_msg(conn, want_tokens=4)
     except Exception as e:
         logging.warning(f"[AUTH] Challenge exchange with {peer_ip} failed: {e}")
@@ -3051,6 +3199,59 @@ def _handle_pin_handshake(conn, parts, peer_ip, encoder_str, raw=""):
             _send_and_close(conn, b"FAIL:BADPIN")
             _pin_note_failure(peer_ip)
 
+def _handle_probe_request(conn, parts, peer_ip):
+    """Run a bounded, authenticated ~1.5 s UDP bandwidth probe for a client."""
+    if netprobe is None or len(parts) < 3:
+        _send_and_close(conn, b"FAIL:PROBE")
+        return
+    cred = parts[1].strip()
+    try:
+        udp_port = int(parts[2])
+    except ValueError:
+        _send_and_close(conn, b"FAIL:BADPORT")
+        return
+    if udp_port < 1024 or udp_port > 65535:
+        _send_and_close(conn, b"FAIL:BADPORT")
+        return
+
+    now = time.monotonic()
+    if now - host_state.probe_last_ts.get(peer_ip, 0.0) < 3.0:
+        _send_and_close(conn, b"FAIL:RATELIMIT")
+        return
+
+    authed = False
+    if cred.startswith("CERTFP:"):
+        fp = cred[len("CERTFP:"):].strip().upper()
+        authed = bool(fp and _verify_fingerprint_trusted(fp))
+    else:
+        with host_state.pin_lock:
+            authed = bool(
+                host_state.pin_code
+                and hmac.compare_digest(cred, host_state.pin_code)
+                and time.time() < host_state.pin_expiry
+            )
+    if not authed:
+        _send_and_close(conn, b"FAIL:UNAUTH")
+        return
+
+    host_state.probe_last_ts[peer_ip] = now
+    try:
+        pkt_size = _udp_ts_pkt_size(peer_ip)
+        logging.info("[PROBE] Running link probe for %s:%d (pkt_size=%d).", peer_ip, udp_port, pkt_size)
+        netprobe.run_host_probe(conn, peer_ip, udp_port, pkt_size=pkt_size)
+    except Exception as e:
+        logging.debug("[PROBE] Failed for %s: %s", peer_ip, e)
+    finally:
+        try:
+            conn.shutdown(socket.SHUT_WR)
+        except Exception:
+            pass
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+
 def _handle_handshake_conn(conn, peer_ip, encoder_str, args):
     conn.settimeout(5.0)
     try:
@@ -3064,6 +3265,10 @@ def _handle_handshake_conn(conn, peer_ip, encoder_str, args):
         if host_state.session_active and host_state.authed_client_ip and peer_ip != host_state.authed_client_ip:
             logging.warning(f"Rejected handshake from {peer_ip}: active session with {host_state.authed_client_ip}")
             _send_and_close(conn, b"BUSY:ACTIVESESSION")
+            return
+
+        if cmd == "PROBE":
+            _handle_probe_request(conn, parts, peer_ip)
             return
 
         if cmd == "HELLO" and len(parts) >= 2 and parts[1].startswith("CERTFP:"):
@@ -3094,8 +3299,12 @@ def tcp_handshake_server(sock, encoder_str, args):
     while not host_state.should_terminate:
         try:
             conn, addr = sock.accept()
-        except OSError:
-            break
+        except OSError as e:
+            if host_state.should_terminate or e.errno == errno.EBADF:
+                break
+            _warn_throttled("handshake-accept", f"Handshake accept error: {e}")
+            time.sleep(0.1)
+            continue
         peer_ip = addr[0]
         logging.info(f"Handshake from {peer_ip}")
         # Each connection gets its own thread + timeout, so one stalled
@@ -3109,6 +3318,76 @@ def _session_still(epoch, ip) -> bool:
     """Is the session that asked for streams still the live one?"""
     return (host_state.session_active and host_state.client_ip == ip
             and host_state.session_epoch == epoch)
+
+def _can_use_live_gst_encoder(args, portal, ps) -> bool:
+    """True when zero-copy live GStreamer VAAPI encoding should be used."""
+    if not (portal and ps and gst_encoder is not None):
+        return False
+    if host_state.gst_encoder_failed:
+        return False
+    hwenc = (getattr(args, "hwenc", "auto") or "auto").lower()
+    if hwenc not in ("auto", "vaapi"):
+        return False
+    if hwenc == "auto" and (has_nvidia() or is_intel_cpu()):
+        # Prefer VAAPI live encoder when VAAPI is the chosen hardware path.
+        if not has_vaapi():
+            return False
+    codec = (getattr(args, "encoder", "h.265") or "h.265").lower()
+    if codec == "none":
+        codec = "h.264"
+    return gst_encoder.available(codec)
+
+
+def _handle_pli(monitor_idx=None):
+    """Trigger an immediate IDR keyframe on live GStreamer video encoder(s)."""
+    now = time.monotonic()
+    if now - host_state.last_pli_ts < 0.20:
+        return
+    host_state.last_pli_ts = now
+    with host_state.video_thread_lock:
+        targets = (
+            [host_state.video_threads[monitor_idx]]
+            if (monitor_idx is not None and monitor_idx in host_state.video_threads)
+            else list(host_state.video_threads.values())
+        )
+    sent = 0
+    for t in targets:
+        if t.send_control({"cmd": "keyframe"}):
+            sent += 1
+    if sent:
+        logging.debug("PLI keyframe requested on %d live video stream(s).", sent)
+
+
+def _handle_feedback(loss_pct: float, freeze_ms: float, rx_kbps: float):
+    """Feed client telemetry into the AIMD controller and update live encoders."""
+    ctrl = host_state.adaptive_ctrl
+    if ctrl is None:
+        return
+    res = ctrl.update(
+        loss_pct=loss_pct,
+        freeze_ms=freeze_ms,
+        rtt_ms=host_state.last_rtt_ms,
+        jitter_ms=host_state.last_jitter_ms,
+        rx_kbps=rx_kbps,
+    )
+    if res is None:
+        return
+    new_kbps, new_fps = res
+    prev_fps = host_state.live_target_fps
+    host_state.live_target_kbps = new_kbps
+    host_state.live_target_fps = new_fps
+    with host_state.video_thread_lock:
+        threads = list(host_state.video_threads.values())
+    applied = 0
+    for t in threads:
+        if t.send_control({"cmd": "bitrate", "kbps": new_kbps}):
+            applied += 1
+        if new_fps != prev_fps:
+            t.send_control({"cmd": "fps", "fps": new_fps})
+    if applied:
+        logging.info("Adaptive (%s): %d kbps @ %d fps (loss=%.1f%%, freeze=%.0f ms, rtt=%.0f ms).",
+                     ctrl.state, new_kbps, new_fps, loss_pct, freeze_ms, host_state.last_rtt_ms)
+
 
 def start_streams_for_current_client(args):
     ip = getattr(host_state, "client_ip", None)
@@ -3126,16 +3405,21 @@ def start_streams_for_current_client(args):
             return
 
         if getattr(host_state, "last_disconnect_ts", 0) > 0:
-            elapsed = time.time() - host_state.last_disconnect_ts
+            elapsed = time.monotonic() - host_state.last_disconnect_ts
             if elapsed < 2.0:
                 logging.debug(f"start_streams_for_current_client: cooldown {elapsed:.2f}s — skipping restart.")
                 return
 
         host_state.starting_streams = True
-        try:
-            host_state.video_threads = {}
-            portal = None
-            if getattr(host_state, "capture_mode", "x11grab") == "portal":
+
+    try:
+        portal = None
+        if getattr(host_state, "capture_mode", "x11grab") == "portal":
+            # Negotiate the portal share *outside* video_thread_lock: a share
+            # dialog can block for up to 120–240 s, and holding video_thread_lock
+            # across it froze GOODBYE, heartbeat timeout, cert replacement and
+            # atexit shutdown.
+            with host_state.portal_lock:
                 portal = getattr(host_state, "portal", None)
                 if portal is None:
                     portal = portal_capture.PortalCapture()
@@ -3158,12 +3442,15 @@ def start_streams_for_current_client(args):
                     logging.error("Portal screen capture could not start: %s", e)
                     set_status("Portal capture failed or declined")
                     return
+
+        with host_state.video_thread_lock:
+            if not _session_still(epoch, ip):
+                logging.info("Session ended while streams were starting — not starting them.")
+                return
+            host_state.video_threads = {}
             for i, mon in enumerate(host_state.monitors):
                 if i in host_state.closed_monitors:
                     continue
-                # A portal prompt can take minutes: the client may have left
-                # while it was up, and an encoder started now would stream to
-                # nobody until the teardown caught up with it.
                 if not _session_still(epoch, ip):
                     logging.info("Session ended while streams were starting — not starting them.")
                     break
@@ -3174,9 +3461,9 @@ def start_streams_for_current_client(args):
                 stream_size = getattr(host_state, "stream_size", None)
                 gpu = bool(portal and ps) and not host_state.portal_gpu_failed \
                     and portal_capture.gpu_feeder_enabled()
-                cmd = build_video_cmd(args, host_state.current_bitrate, mon, UDP_VIDEO_PORT + i,
-                                      portal_stream=ps, stream_size=stream_size, gpu_feeder=gpu)
-                if not cmd:
+                ff_cmd = build_video_cmd(args, host_state.current_bitrate, mon, UDP_VIDEO_PORT + i,
+                                         portal_stream=ps, stream_size=stream_size, gpu_feeder=gpu)
+                if not ff_cmd:
                     logging.error(f"Failed to build video cmd for monitor {i}; skipping.")
                     continue
                 # build_video_cmd's -video_size comes from the same call: what
@@ -3184,14 +3471,62 @@ def start_streams_for_current_client(args):
                 feeder = portal_capture.build_feeder_cmd(
                     ps, fps=args.framerate,
                     size=_portal_stream_size(ps, stream_size), gpu=gpu) if (portal and ps) else None
+                relay_cmd = _video_relay_cmd(UDP_VIDEO_PORT + i)
+
+                if _can_use_live_gst_encoder(args, portal, ps):
+                    w, h = _portal_stream_size(ps, stream_size)
+                    fps_i = portal_capture.parse_framerate(args.framerate, 60)
+                    bits = _parse_bitrate_bits(str(host_state.current_bitrate or ""))
+                    max_kbps = max(2000, int(bits // 1000)) if bits > 0 else 20000
+                    start_kbps = max_kbps
+                    if getattr(args, "adaptive", False) and adaptive_mod is not None:
+                        if host_state.adaptive_ctrl is None:
+                            host_state.adaptive_ctrl = adaptive_mod.AdaptiveController(
+                                max_kbps=max_kbps, max_fps=fps_i, net_mode=host_state.net_mode,
+                            )
+                        start_kbps = host_state.adaptive_ctrl.target_kbps
+                    host_state.live_target_kbps = start_kbps
+                    host_state.live_target_fps = fps_i
+                    dest_host, dest_port = _video_dest(ip, UDP_VIDEO_PORT + i)
+                    pkt_size = _video_pkt_size(ip)
+                    try:
+                        gop_i = int(args.gop) if int(args.gop) > 0 else 60
+                    except Exception:
+                        gop_i = 60
+                    # With PLI keyframe-on-demand active, longer periodic GOPs
+                    # avoid needless IDR bursts over WAN while losses still
+                    # recover in ~1 RTT.
+                    if getattr(args, "adaptive", False):
+                        gop_i = max(gop_i, fps_i * 2)
+                    codec = (args.encoder or "h.265").lower()
+                    if codec == "none":
+                        codec = "h.264"
+                    gst_cmd = gst_encoder.build_cmd(
+                        node=ps["node"], width=w, height=h, fps=fps_i, codec=codec,
+                        bitrate_kbps=start_kbps, dest_host=dest_host, dest_port=dest_port,
+                        pkt_size=pkt_size, gop=gop_i, slices=_slices_count(),
+                        keepalive_ms=int(os.environ.get("LINUXPLAY_KEEPALIVE_MS", "200") or "0"),
+                    )
+                    if gst_cmd:
+                        logging.info("Video %d: using zero-copy live GStreamer VAAPI encoder "
+                                     "(%s, %dx%d@%d, %d kbps%s).",
+                                     i, codec, w, h, fps_i, start_kbps,
+                                     ", adaptive+PLI" if host_state.adaptive_ctrl else ", PLI")
+                        t = StreamThread(gst_cmd, f"Video {i}", feeder_cmd=None,
+                                         fallback=(ff_cmd, feeder),
+                                         relay_cmd=relay_cmd)
+                        t.start()
+                        host_state.video_threads[i] = t
+                        continue
+
                 fallback = (build_video_cmd(args, host_state.current_bitrate, mon,
                                             UDP_VIDEO_PORT + i, portal_stream=ps,
                                             stream_size=stream_size),
                             portal_capture.build_feeder_cmd(
                                 ps, fps=args.framerate,
                                 size=_portal_stream_size(ps, stream_size))) if gpu else None
-                t = StreamThread(cmd, f"Video {i}", feeder_cmd=feeder, fallback=fallback,
-                                 relay_cmd=_video_relay_cmd(UDP_VIDEO_PORT + i))
+                t = StreamThread(ff_cmd, f"Video {i}", feeder_cmd=feeder, fallback=fallback,
+                                 relay_cmd=relay_cmd)
                 t.start()
                 host_state.video_threads[i] = t
 
@@ -3200,9 +3535,10 @@ def start_streams_for_current_client(args):
                 host_state.audio_thread = StreamThread(None, "Audio",
                                                        cmd_factory=build_audio_cmd)
                 host_state.audio_thread.start()
-        except Exception as e:
-            logging.error(f"start_streams_for_current_client: exception while starting — {e}")
-        finally:
+    except Exception as e:
+        logging.error(f"start_streams_for_current_client: exception while starting — {e}")
+    finally:
+        with host_state.video_thread_lock:
             host_state.starting_streams = False
 
 def control_listener(sock):
@@ -3259,6 +3595,39 @@ def control_listener(sock):
                         host_state.net_mode = mode
                 continue
 
+            elif cmd == "PLI":
+                idx = None
+                if len(tokens) >= 2:
+                    try:
+                        idx = int(tokens[1])
+                    except ValueError:
+                        idx = None
+                _handle_pli(idx)
+                continue
+            elif cmd == "FEEDBACK" and len(tokens) >= 4:
+                try:
+                    loss_pct = float(tokens[1])
+                    freeze_ms = float(tokens[2])
+                    rx_kbps = float(tokens[3])
+                except ValueError:
+                    continue
+                _handle_feedback(loss_pct, freeze_ms, rx_kbps)
+                continue
+            elif cmd == "PAUSE":
+                if not host_state.stream_paused:
+                    logging.info("Client paused streaming (display asleep) — stopping encoders.")
+                    host_state.stream_paused = True
+                    stop_streams_only()
+                    host_state.last_disconnect_ts = 0.0
+                    set_status("Client paused (display asleep)")
+                continue
+            elif cmd == "RESUME":
+                if host_state.stream_paused:
+                    logging.info("Client resumed streaming — restarting encoders.")
+                    host_state.stream_paused = False
+                    host_state.last_disconnect_ts = 0.0
+                    set_status(f"Client: {peer_ip}")
+                continue
             elif cmd == "GOODBYE":
                 logging.info(f"Client at {peer_ip} disconnected cleanly.")
                 try:
@@ -3317,16 +3686,22 @@ def control_listener(sock):
             elif cmd == "KEY_RELEASE" and len(tokens) == 2:
                 _inject_key("up", tokens[1])
 
-        except OSError:
-            break
+        except OSError as e:
+            if host_state.should_terminate or e.errno == errno.EBADF:
+                break
+            _warn_throttled("control-oserror", f"Control socket error: {e}")
+            time.sleep(0.1)
+            continue
         except Exception as e:
             error_streak += 1
             _warn_throttled("control-listener", f"Control listener error: {e}", exc_info=True)
             if error_streak > 50:
-                logging.critical("Control listener stopped after %d consecutive errors: %s",
-                                 error_streak, e)
-                break
-            time.sleep(0.05)
+                logging.error("Control listener hit %d consecutive errors (%s) — backing off.",
+                              error_streak, e)
+                error_streak = 0
+                time.sleep(1.0)
+            else:
+                time.sleep(0.05)
 
 def clipboard_monitor_host():
     if not HAVE_PYPERCLIP:
@@ -3382,8 +3757,12 @@ def clipboard_listener_host(sock):
                         _warn_throttled("clipboard-apply", f"Clipboard apply failed: {e}")
                     finally:
                         host_state.ignore_clipboard_update = False
-        except OSError:
-            break
+        except OSError as e:
+            if host_state.should_terminate or e.errno == errno.EBADF:
+                break
+            _warn_throttled("clipboard-oserror", f"Clipboard socket error: {e}")
+            time.sleep(0.2)
+            continue
         except Exception as e:
             _warn_throttled("clipboard-listener", f"Clipboard listener error: {e}")
             time.sleep(0.2)
@@ -3629,10 +4008,10 @@ def heartbeat_manager(args):
 
     last_ping = 0.0
     last_note = 0.0
-    host_state.last_pong_ts = time.time()
+    host_state.last_pong_ts = time.monotonic()
 
     while not host_state.should_terminate:
-        now = time.time()
+        now = time.monotonic()
 
         # Read once: end_session() may clear it between a check and a send.
         ip = host_state.client_ip
@@ -3641,9 +4020,10 @@ def heartbeat_manager(args):
                 try:
                     # The timestamp comes back in the PONG, which is how the
                     # client's overlay gets a real round-trip time.
-                    s.sendto(f"PING {time.time():.6f}".encode("ascii"),
+                    ping_ts = time.monotonic()
+                    s.sendto(f"PING {ping_ts:.6f}".encode("ascii"),
                              (ip, UDP_HEARTBEAT_PORT))
-                    last_ping = now
+                    last_ping = ping_ts
                 except Exception as e:
                     logging.warning("Heartbeat send error: %s", e)
             # A share dialog waiting for someone at the host: tell the client
@@ -3661,12 +4041,18 @@ def heartbeat_manager(args):
             try:
                 data, addr = s.recvfrom(1024)
                 msg = data.decode("utf-8", errors="ignore").strip()
-                _handle_pong(msg, addr[0], now)
+                # Measure arrival *after* recvfrom so RTT is positive and exact.
+                _handle_pong(msg, addr[0], time.monotonic())
             except socket.timeout:
                 pass
+            except OSError as e:
+                if host_state.should_terminate or e.errno == errno.EBADF:
+                    break
+                time.sleep(0.1)
             except Exception as e:
                 logging.debug("Heartbeat recv error: %s", e)
 
+            now = time.monotonic()
             if (now - host_state.last_pong_ts) > HEARTBEAT_TIMEOUT and (now - host_state.last_disconnect_ts) > 10:
                 if host_state.client_ip:
                     logging.warning(
@@ -3680,9 +4066,38 @@ def heartbeat_manager(args):
 
                     time.sleep(RECONNECT_COOLDOWN)
 
-                host_state.last_pong_ts = now
+                host_state.last_pong_ts = time.monotonic()
         else:
             time.sleep(0.5)
+    try:
+        s.close()
+    except Exception:
+        pass
+    host_state.heartbeat_sock = None
+
+_nvml_state = {"init": False, "mod": None, "handle": None}
+
+
+def _nvml_util():
+    """Return NVML utilization object, initializing pynvml at most once."""
+    if not _nvml_state["init"]:
+        _nvml_state["init"] = True
+        try:
+            import pynvml
+            pynvml.nvmlInit()
+            _nvml_state["mod"] = pynvml
+            _nvml_state["handle"] = pynvml.nvmlDeviceGetHandleByIndex(0)
+        except Exception:
+            _nvml_state["mod"] = None
+            _nvml_state["handle"] = None
+    mod, h = _nvml_state["mod"], _nvml_state["handle"]
+    if mod is None or h is None:
+        return None
+    try:
+        return mod.nvmlDeviceGetUtilizationRates(h)
+    except Exception:
+        return None
+
 
 def resource_monitor():
     p = psutil.Process(os.getpid())
@@ -3703,14 +4118,9 @@ def resource_monitor():
         return total / (1024 * 1024)
 
     def read_gpu_usage():
-        try:
-            import pynvml
-            pynvml.nvmlInit()
-            handle = pynvml.nvmlDeviceGetHandleByIndex(0)
-            util = pynvml.nvmlDeviceGetUtilizationRates(handle)
+        util = _nvml_util()
+        if util is not None:
             return f"GPU: {util.gpu}% VRAM: {util.memory}% (NVENC)"
-        except Exception:
-            pass
 
         try:
             for card in os.listdir("/sys/class/drm"):
@@ -3764,41 +4174,45 @@ def stats_broadcast():
             pass
         return total / (1024 * 1024)
 
-    while not host_state.should_terminate:
-        ip = host_state.client_ip
-        if ip:
-            try:
-                cpu = psutil.cpu_percent(interval=None)
-                mem = get_host_memory_mb()
-
-                gpu = 0.0
+    try:
+        while not host_state.should_terminate:
+            ip = host_state.client_ip
+            if ip:
                 try:
-                    import pynvml
-                    pynvml.nvmlInit()
-                    h = pynvml.nvmlDeviceGetHandleByIndex(0)
-                    gpu = float(pynvml.nvmlDeviceGetUtilizationRates(h).gpu)
-                except Exception:
-                    try:
-                        for card in os.listdir("/sys/class/drm"):
-                            busy_path = f"/sys/class/drm/{card}/device/gpu_busy_percent"
-                            if os.path.exists(busy_path):
-                                with open(busy_path) as f:
-                                    gpu = float(f.read().strip())
-                                break
-                    except Exception:
-                        gpu = 0.0
+                    cpu = psutil.cpu_percent(interval=None)
+                    mem = get_host_memory_mb()
 
-                msg = _stats_payload(cpu, gpu, mem)
-                sock.sendto(msg.encode("utf-8"), (ip, UDP_HEARTBEAT_PORT))
-                if not started_log_done:
-                    started_log_done = True
-                    logging.info("Stats broadcast to %s started (%d bytes, UDP %d).",
-                                 ip, len(msg), UDP_HEARTBEAT_PORT)
-            except Exception as e:
-                # Silent failure here is indistinguishable from a client-side
-                # bug: the overlay just reads zeros.
-                _warn_throttled("stats-send", f"Stats broadcast send failed: {e}")
-        time.sleep(1)
+                    util = _nvml_util()
+                    if util is not None:
+                        gpu = float(util.gpu)
+                    else:
+                        gpu = 0.0
+                        try:
+                            for card in os.listdir("/sys/class/drm"):
+                                busy_path = f"/sys/class/drm/{card}/device/gpu_busy_percent"
+                                if os.path.exists(busy_path):
+                                    with open(busy_path) as f:
+                                        gpu = float(f.read().strip())
+                                    break
+                        except Exception:
+                            gpu = 0.0
+
+                    msg = _stats_payload(cpu, gpu, mem)
+                    sock.sendto(msg.encode("utf-8"), (ip, UDP_HEARTBEAT_PORT))
+                    if not started_log_done:
+                        started_log_done = True
+                        logging.info("Stats broadcast to %s started (%d bytes, UDP %d).",
+                                     ip, len(msg), UDP_HEARTBEAT_PORT)
+                except Exception as e:
+                    # Silent failure here is indistinguishable from a client-side
+                    # bug: the overlay just reads zeros.
+                    _warn_throttled("stats-send", f"Stats broadcast send failed: {e}")
+            time.sleep(1)
+    finally:
+        try:
+            sock.close()
+        except Exception:
+            pass
 
 class GamepadServer(threading.Thread):
     def __init__(self):
@@ -3879,12 +4293,17 @@ class GamepadServer(threading.Thread):
 
         while self._running and not host_state.should_terminate:
             try:
+                ready, _, _ = select.select([self.sock], [], [], 0.25)
+                if not ready:
+                    continue
                 n, addr = self.sock.recvfrom_into(buf)
             except BlockingIOError:
-                time.sleep(0.0005)
                 continue
-            except OSError:
-                break
+            except OSError as e:
+                if not self._running or host_state.should_terminate or e.errno == errno.EBADF:
+                    break
+                time.sleep(0.1)
+                continue
             if n < 5:
                 continue
 
@@ -3993,22 +4412,33 @@ def _session_tick(args, st):
         st["failures"] = 0
         st["next_attempt"] = 0.0
 
-    if time.time() - host_state.last_disconnect_ts < RECONNECT_COOLDOWN:
+    if time.monotonic() - host_state.last_disconnect_ts < RECONNECT_COOLDOWN:
         return
 
     ip = host_state.client_ip
     live = bool(ip and host_state.session_active)
+    if live and host_state.stream_paused:
+        return
     if (live and host_state.video_threads and host_state.streams_net_mode
             and host_state.streams_net_mode != host_state.net_mode):
-        logging.info("Restarting streams for network mode %s.", host_state.net_mode)
-        stop_streams_only()
-        # Deliberate restart, not a disconnect: no cooldown black-out.
-        host_state.last_disconnect_ts = 0.0
-        return
+        # Tunneled paths (MTU < 1500, e.g. Tailscale) already start with WAN
+        # audio/video buffering; skip restarting identical streams when the
+        # client's NET vpn/wifi arrives seconds later.
+        tunneled = _path_mtu(str(ip)) < 1500
+        old_wan = host_state.streams_net_mode in ("wifi", "vpn") or tunneled
+        new_wan = host_state.net_mode in ("wifi", "vpn") or tunneled
+        if old_wan == new_wan:
+            host_state.streams_net_mode = host_state.net_mode
+        else:
+            logging.info("Restarting streams for network mode %s.", host_state.net_mode)
+            stop_streams_only()
+            # Deliberate restart, not a disconnect: no cooldown black-out.
+            host_state.last_disconnect_ts = 0.0
+            return
     wanted = [i for i in range(len(host_state.monitors or [None]))
               if i not in host_state.closed_monitors]
     if live and wanted and not host_state.video_threads:
-        if time.time() < st["next_attempt"]:
+        if time.monotonic() < st["next_attempt"]:
             return
         epoch = host_state.session_epoch
         set_status(f"Client: {ip}")
@@ -4022,51 +4452,51 @@ def _session_tick(args, st):
         else:
             st["failures"] += 1
             delay = min(2.0 * (2 ** (st["failures"] - 1)), 30.0)
-            st["next_attempt"] = time.time() + delay
+            st["next_attempt"] = time.monotonic() + delay
             logging.error("Streams did not start (attempt %d) — retrying in %.0fs.",
                           st["failures"], delay)
             set_status(f"Streams failed to start — retrying in {int(delay)}s…")
     elif (live and host_state.video_threads
           and args.audio == "enable" and not host_state.audio_thread):
         # Video is healthy but the audio stream gave up: bring back audio only.
-        logging.info("Restarting the audio stream.")
-        host_state.audio_thread = StreamThread(None, "Audio", cmd_factory=build_audio_cmd)
-        host_state.audio_thread.start()
+        epoch = host_state.session_epoch
+        with host_state.video_thread_lock:
+            if _session_still(epoch, ip) and host_state.video_threads and not host_state.audio_thread:
+                logging.info("Restarting the audio stream.")
+                host_state.audio_thread = StreamThread(None, "Audio", cmd_factory=build_audio_cmd)
+                host_state.audio_thread.start()
     elif live and args.audio == "enable" and host_state.audio_thread:
         _audio_watch()
 
 def session_manager(args):
     st = {"epoch": host_state.session_epoch, "failures": 0, "next_attempt": 0.0}
     while not host_state.should_terminate:
-        _session_tick(args, st)
+        try:
+            _session_tick(args, st)
+        except Exception as e:
+            _warn_throttled("session-manager", f"Session manager tick error: {e}", exc_info=True)
         time.sleep(0.5)
 
 def _signal_handler(signum, frame):
-    logging.info("Signal %s received, shutting down…", signum)
-    trigger_shutdown(f"Signal {signum}")
-    # A signal handler runs in the main thread, which may itself be holding
-    # video_thread_lock across a portal prompt — so this must not wait on that
-    # lock without a bound. (stop_all() unbounded here is what left the host
-    # unkillable: the handler blocked on a lock its own thread owned, and a
-    # second Ctrl+C just re-entered it.)
-    stop_all(lock_timeout=SIGNAL_STOP_LOCK_TIMEOUT)
-    try:
-        sys.exit(0)
-    except SystemExit:
-        pass
+    # Signal handlers run asynchronously in the main thread: set the flag only
+    # and let core_main's loop perform the orderly teardown (no logging/locks
+    # inside a signal handler, avoiding re-entrancy deadlocks).
+    if not host_state.should_terminate:
+        host_state.clean_shutdown = True
+        host_state.shutdown_reason = f"Signal {signum}"
+        host_state.should_terminate = True
 
 def _gui_signal_handler(signum, frame):
     """SIGTERM while the Qt event loop runs (logout, launcher takeover).
 
     A signal handler runs in the main thread but *inside* Qt's C++ loop, so it
-    must not touch widgets or emit Qt signals: set the flag and let HostWindow's
-    timer close the window through the normal path — which then runs stop_all()
-    (portal CloseSession, encoder reaping) instead of dying unregistered.
+    must not touch widgets, logging locks, or emit Qt signals: set the flag and
+    let HostWindow's timer close the window through the normal path.
     """
     if not host_state.should_terminate:
+        host_state.clean_shutdown = True
         host_state.shutdown_reason = f"Signal {signum}"
         host_state.should_terminate = True
-        logging.critical("Signal %s received, shutting down…", signum)
 
 def core_main(args, use_signals=True) -> int:
     if use_signals:
@@ -4149,14 +4579,14 @@ def core_main(args, use_signals=True) -> int:
         while not host_state.should_terminate:
             time.sleep(0.2)
     except KeyboardInterrupt:
-        trigger_shutdown("KeyboardInterrupt")
+        trigger_shutdown("KeyboardInterrupt", clean=True)
 
     reason = host_state.shutdown_reason
-    stop_all()
-    if reason:
+    stop_all(lock_timeout=SIGNAL_STOP_LOCK_TIMEOUT)
+    if reason and not host_state.clean_shutdown:
         logging.critical("Stopped due to error: %s", reason)
         return 1
-    logging.info("Shutdown complete.")
+    logging.info("Shutdown complete%s.", f" ({reason})" if reason else "")
     return 0
 
 class LogEmitter(QObject):
@@ -4427,7 +4857,6 @@ class HostWindow(QWidget):
         def _run():
             rc = core_main(self.args, use_signals=False)
             self.core_rc = rc
-            QTimer.singleShot(0, lambda: QApplication.instance().exit(rc))
 
         self.core_thread = threading.Thread(target=_run, name="HostCore", daemon=True)
         self.core_thread.start()
@@ -4439,11 +4868,15 @@ class HostWindow(QWidget):
         the last window would tear the process down while stop_all() is still
         closing the portal session and reaping encoders.
         """
-        if host_state.should_terminate:
+        if host_state.should_terminate or self.core_rc is not None:
             self.stopBtn.setEnabled(False)
             if not self._core_running():
                 self._close_requested_at = 0.0
+                rc = self.core_rc if self.core_rc is not None else 0
                 self.close()
+                app = QApplication.instance()
+                if app is not None:
+                    app.exit(rc)
 
     def _core_running(self):
         try:
@@ -4456,7 +4889,7 @@ class HostWindow(QWidget):
             return
         self.stopBtn.setEnabled(False)
         self.append_log("Stop requested by user.")
-        trigger_shutdown("User pressed Stop")
+        trigger_shutdown("User pressed Stop", clean=True)
 
     def append_log(self, text: str):
         # QPlainTextEdit follows the end by itself while the view is scrolled
@@ -4499,16 +4932,17 @@ class HostWindow(QWidget):
 
     def closeEvent(self, event):
         if not host_state.should_terminate:
-            trigger_shutdown("Window closed")
+            trigger_shutdown("Window closed", clean=True)
         self.stopBtn.setEnabled(False)
         # Let stop_all() finish on the core thread; _poll_core_done() closes the
         # window for real once it has (or after the grace period, so a wedged
         # shutdown can still be abandoned by the user).
         if self._core_running():
-            if (time.time() - self._close_requested_at) < GUI_CLOSE_GRACE_SECS:
-                if not self._close_requested_at:
-                    self._close_requested_at = time.time()
-                    self.append_log("Stopping streams…")
+            now = time.monotonic()
+            if not self._close_requested_at:
+                self._close_requested_at = now
+                self.append_log("Stopping streams…")
+            if (now - self._close_requested_at) < GUI_CLOSE_GRACE_SECS:
                 event.ignore()
                 return
         host_state.gui_window = None
@@ -4572,7 +5006,7 @@ def main():
         w = HostWindow(args)
         w.show()
         rc = app.exec_()
-        sys.exit(rc)
+        sys.exit(w.core_rc if w.core_rc is not None else rc)
     else:
         rc = core_main(args, use_signals=True)
         sys.exit(rc)

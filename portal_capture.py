@@ -189,6 +189,18 @@ class PortalCapture:
         msg = new_method_call(dbus_obj, "AddMatch", "s", (rule.serialise(),))
         self.conn.send_and_get_reply(msg, timeout=10)
 
+    def _close_portal_session(self):
+        """Close the ScreenCast session on org.freedesktop.portal.Session."""
+        if not (self.conn and self.session):
+            return
+        try:
+            sess_obj = DBusAddress(self.session, bus_name=PORTAL_DEST,
+                                   interface="org.freedesktop.portal.Session")
+            msg = new_method_call(sess_obj, "Close", "", ())
+            self.conn.send_and_get_reply(msg, timeout=5)
+        except Exception:
+            pass
+
     # ── negotiation ──────────────────────────────────────────────────
     def _reset_session(self):
         """Forget a failed negotiation so the next call prompts again.
@@ -198,11 +210,7 @@ class PortalCapture:
         make every subsequent ensure() return True immediately with empty
         streams — the portal path would never ask again until a host restart.
         """
-        if self.conn and self.session:
-            try:
-                self._call("CloseSession", "o", (self.session,), timeout=5)
-            except Exception:
-                pass
+        self._close_portal_session()
         self.session = None
         self.streams = []
         if self.conn:
@@ -293,7 +301,7 @@ class PortalCapture:
             return self._request("SelectSources", "oa{sv}", (self.session, options),
                                  timeout=15, path=path, dialog_timeout=timeout_dialog)
 
-        self.waiting_since = time.time()
+        self.waiting_since = time.monotonic()
         try:
             code, results = _select_sources(restore_token)
             prompt_secs = self.last_request_secs
@@ -372,11 +380,7 @@ class PortalCapture:
         return self.streams[0] if self.streams else None
 
     def close(self):
-        if self.conn and self.session:
-            try:
-                self._call("CloseSession", "o", (self.session,), timeout=5)
-            except Exception:
-                pass
+        self._close_portal_session()
         self.session = None
         self.streams = []
         if self.conn:
@@ -422,7 +426,14 @@ def build_feeder_cmd(stream, fps=None, size=None, gpu=False):
             else f"video/x-raw,format=BGRx,width={w},height={h}")
     if fps_i:
         caps += f",framerate={fps_i}/1"
-    cmd = ["gst-launch-1.0", "-q", "pipewiresrc", f"path={stream['node']}", "!"]
+    # keepalive-time=200: resend the last buffer every 200 ms on a still desktop
+    # so a lost packet never leaves the client frozen for tens of seconds waiting
+    # for 30 more damage events (fix-plan 13). LINUXPLAY_KEEPALIVE_MS=0 disables.
+    keepalive_ms = int(os.environ.get("LINUXPLAY_KEEPALIVE_MS", "200") or "0")
+    cmd = ["gst-launch-1.0", "-q", "pipewiresrc", f"path={stream['node']}"]
+    if keepalive_ms > 0:
+        cmd.append(f"keepalive-time={keepalive_ms}")
+    cmd.append("!")
     if fps_i:
         cmd += ["videorate", "drop-only=true", "!"]
     if gpu:

@@ -143,6 +143,7 @@ def port_busy(timeout=0.4):
     bind failure it would otherwise cause surfaces far from its cause.
     """
     s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     s.settimeout(timeout)
     try:
         s.bind(("", HANDSHAKE_PORT))
@@ -200,8 +201,8 @@ def shutdown_host(pids, released, timeout=8.0):
         except Exception as e:
             logging.warning("Could not signal host PID %s: %s", pid, e)
 
-    deadline = time.time() + max(0.0, timeout)
-    while time.time() < deadline:
+    deadline = time.monotonic() + max(0.0, timeout)
+    while time.monotonic() < deadline:
         if released():
             return True
         time.sleep(0.1)
@@ -213,8 +214,8 @@ def shutdown_host(pids, released, timeout=8.0):
             os.kill(pid, signal.SIGKILL)
         except Exception:
             pass
-    deadline = time.time() + 3.0
-    while time.time() < deadline:
+    deadline = time.monotonic() + 3.0
+    while time.monotonic() < deadline:
         if released():
             return True
         time.sleep(0.1)

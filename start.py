@@ -12,6 +12,10 @@ import shutil
 
 import hostcmd
 import hostlock
+try:
+    import netprobe
+except Exception:
+    netprobe = None
 
 from PyQt5.QtWidgets import (
     QApplication, QWidget, QTabWidget, QVBoxLayout, QHBoxLayout,
@@ -91,6 +95,7 @@ class LaunchEmitter(QObject):
     """
     host_exited = pyqtSignal(object, object)      # (process, returncode)
     client_exited = pyqtSignal(object, object)
+    probe_done = pyqtSignal(object)               # dict from netprobe.run_client_probe
 
 
 launch_emitter = LaunchEmitter()
@@ -1001,6 +1006,24 @@ class ClientTab(QWidget):
         self.startButton.clicked.connect(self.start_client)
         button_layout.addWidget(self.startButton)
 
+        self.probeButton = QPushButton("Check Link")
+        self.probeButton.setToolTip(
+            "Run a ~1.5 s Tailscale + UDP probe to measure throughput, loss and recommended bitrate."
+        )
+        self.probeButton.clicked.connect(self._run_link_probe)
+        button_layout.addWidget(self.probeButton)
+
+        self.applyProbeButton = QPushButton("Apply Recommendation")
+        self.applyProbeButton.setVisible(False)
+        self.applyProbeButton.clicked.connect(self._apply_probe_recommendation)
+        button_layout.addWidget(self.applyProbeButton)
+
+        self.probeResultLabel = QLabel("")
+        self.probeResultLabel.setWordWrap(True)
+        self.probeResultLabel.setStyleSheet("color: #9cdcfe;")
+        self._last_probe = None
+        launch_emitter.probe_done.connect(self._on_probe_done)
+
         # Track the client this window started: without the slot and the poll
         # timer every click launched another full client.
         self.client_process = None
@@ -1010,8 +1033,56 @@ class ClientTab(QWidget):
 
         main_layout.addWidget(form_group)
         main_layout.addLayout(button_layout)
+        main_layout.addWidget(self.probeResultLabel)
         main_layout.addStretch()
         self.setLayout(main_layout)
+
+    def _run_link_probe(self):
+        if netprobe is None:
+            self.probeResultLabel.setText("Link checker unavailable (netprobe.py missing).")
+            return
+        host_ip = self.hostIPEdit.currentText().strip()
+        if not host_ip:
+            self.probeResultLabel.setText("Enter a Host IP first.")
+            return
+        self.probeButton.setEnabled(False)
+        self.applyProbeButton.setVisible(False)
+        self.probeResultLabel.setText(f"Probing {host_ip} (~1.5 s)…")
+        pin = self.pinEdit.text().strip()
+        fp = netprobe._read_local_cert_fp(HERE)
+
+        def _worker():
+            res = netprobe.run_client_probe(host_ip, cert_fp=fp, pin=pin)
+            launch_emitter.probe_done.emit(res)
+
+        threading.Thread(target=_worker, name="LinkProbe", daemon=True).start()
+
+    def _on_probe_done(self, res):
+        self.probeButton.setEnabled(True)
+        if not isinstance(res, dict) or not res.get("ok"):
+            err = (res or {}).get("error", "probe failed") if isinstance(res, dict) else "probe failed"
+            self.probeResultLabel.setText(f"Link check failed: {err}")
+            self._last_probe = None
+            self.applyProbeButton.setVisible(False)
+            return
+        self._last_probe = res
+        self.probeResultLabel.setText(res.get("summary", "Probe succeeded."))
+        self.applyProbeButton.setVisible(True)
+
+    def _apply_probe_recommendation(self):
+        res = self._last_probe
+        if not res:
+            return
+        cfg = load_cfg()
+        host_cfg = cfg.setdefault("host", {})
+        host_cfg["bitrate"] = res["recommended_label"]
+        host_cfg["framerate"] = str(res["recommended_fps"])
+        host_cfg["adaptive"] = bool(res.get("adaptive_recommended", True))
+        save_cfg(cfg)
+        self.probeResultLabel.setText(
+            f"Saved host recommendation: {res['recommended_label']} @ "
+            f"{res['recommended_fps']} fps (Adaptive {'ON' if host_cfg['adaptive'] else 'OFF'})."
+        )
 
     def _poll_client_state(self):
         if self.client_process is not None and self.client_process.poll() is not None:

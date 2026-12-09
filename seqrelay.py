@@ -54,19 +54,46 @@ def parse_rtp(data):
     return seq, ssrc, data[off:end]
 
 
-def run_sender(listen_port, dest_host, dest_port):
-    """Host side: number every datagram ffmpeg sends to 127.0.0.1:listen_port."""
+def _set_sockbuf(sock, opt, wanted):
+    """Set SO_RCVBUF/SO_SNDBUF with graceful fallbacks (macOS maxsockbuf ~7 MiB)."""
+    for sz in (wanted, 4 << 20, 2 << 20, 1 << 20):
+        if sz > wanted:
+            continue
+        try:
+            sock.setsockopt(socket.SOL_SOCKET, opt, sz)
+            return sz
+        except OSError:
+            continue
+    return 0
+
+
+def run_sender(listen_port, dest_host, dest_port, pace_kbps=0):
+    """Host side: number every datagram ffmpeg sends to 127.0.0.1:listen_port.
+
+    When `pace_kbps > 0`, a lightweight token-bucket pacer spreads large IDR
+    keyframe bursts (200-350 KB) across ~8-15 ms instead of blasting them in
+    <1 ms and overflowing shallow ISP/Tailscale/DERP queues. Small P-frames
+    fit inside the burst allowance and leave with zero added delay.
+    """
     rx = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    rx.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 8 << 20)
+    _set_sockbuf(rx, socket.SO_RCVBUF, 8 << 20)
     rx.bind(("127.0.0.1", listen_port))
     rx.settimeout(1.0)
     family = socket.AF_INET6 if ":" in dest_host else socket.AF_INET
     tx = socket.socket(family, socket.SOCK_DGRAM)
-    tx.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 4 << 20)
+    _set_sockbuf(tx, socket.SO_SNDBUF, 4 << 20)
     dest = (dest_host, dest_port)
     seq = random.getrandbits(16)
     ssrc = random.getrandbits(32)
     parent = os.getppid()
+
+    # Token bucket: pace at 1.5x target bitrate (headroom for VBR peaks) with a
+    # 12 KB burst allowance so normal P-frames go out immediately.
+    pace_bps = max(0.0, float(pace_kbps) * 1000.0 * 1.5 / 8.0) if pace_kbps else 0.0
+    burst_bytes = 12 * 1024.0
+    tokens = burst_bytes
+    last_t = time.monotonic()
+
     while True:
         try:
             data = rx.recv(65536)
@@ -74,7 +101,20 @@ def run_sender(listen_port, dest_host, dest_port):
             if os.getppid() != parent:                  # the host is gone: so are we
                 return
             continue
-        ts = int(time.monotonic() * 90000)
+        now = time.monotonic()
+        if pace_bps > 0.0:
+            tokens = min(burst_bytes, tokens + (now - last_t) * pace_bps)
+            last_t = now
+            pkt_len = len(data) + RTP_HEADER
+            if tokens < pkt_len:
+                need = (pkt_len - tokens) / pace_bps
+                if need > 0.0002:
+                    time.sleep(min(need, 0.02))
+                    now = time.monotonic()
+                    tokens = min(burst_bytes, tokens + (now - last_t) * pace_bps)
+                    last_t = now
+            tokens = max(0.0, tokens - pkt_len)
+        ts = int(now * 90000)
         try:
             tx.sendto(rtp_packet(seq, ts, ssrc, data), dest)
         except OSError:
@@ -93,7 +133,10 @@ class Reorderer:
       plain      datagrams without an RTP header, passed through
     """
 
-    RESYNC_AFTER = 16           # this many "old" datagrams in a row = the sender restarted
+    # Require a long sequential run of "old" datagrams before resyncing on the
+    # same SSRC — a real sender restart always picks a fresh SSRC, whereas WAN
+    # or Tailscale DERP stalls can deliver >16 late datagrams in a burst.
+    RESYNC_AFTER = 64
 
     def __init__(self, wait=0.05, depth=1024):
         self.wait = wait
@@ -103,7 +146,11 @@ class Reorderer:
         self.held = {}
         self.gap_since = None
         self._behind_run = 0
+        self._behind_last = None
         self.received = self.reordered = self.skipped = self.late = self.plain = 0
+
+    def set_wait(self, wait):
+        self.wait = max(0.02, min(0.25, float(wait)))
 
     def deadline(self):
         return None if self.gap_since is None else self.gap_since + self.wait
@@ -153,10 +200,14 @@ class Reorderer:
                 out += self._give_up(now)
         else:                                           # behind: already given up on
             self.late += 1
-            self._behind_run += 1
+            if self._behind_last is not None and ((seq - self._behind_last) & 0xFFFF) == 1:
+                self._behind_run += 1
+            else:
+                self._behind_run = 1
+            self._behind_last = seq
             if self._behind_run >= self.RESYNC_AFTER:
                 self._flush_all(out)
-                self.expected, self._behind_run = (seq + 1) & 0xFFFF, 0
+                self.expected, self._behind_run, self._behind_last = (seq + 1) & 0xFFFF, 0, None
                 out.append(payload)
         return out
 
@@ -189,11 +240,23 @@ class ReorderRelay(threading.Thread):
         # No SO_REUSEADDR/PORT: two sockets on one unicast port split the
         # datagrams between them, so a taken port must fail here, loudly.
         self.rx = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        self.rx.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 8 << 20)
-        self.rx.bind(("0.0.0.0", listen_port))
+        try:
+            _set_sockbuf(self.rx, socket.SO_RCVBUF, 8 << 20)
+            self.rx.bind(("0.0.0.0", listen_port))
+        except OSError:
+            self.rx.close()
+            raise
         self.tx = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        _set_sockbuf(self.tx, socket.SO_SNDBUF, 4 << 20)
         self._stop = threading.Event()
         self._said_mode = False
+
+    def set_wait(self, wait):
+        self.order.set_wait(wait)
+
+    def stats_snapshot(self):
+        o = self.order
+        return (o.received, o.reordered, o.skipped, o.late)
 
     def _send(self, datagrams):
         for d in datagrams:
@@ -252,16 +315,19 @@ class ReorderRelay(threading.Thread):
 
     def stop(self):
         self._stop.set()
-        try:
-            self.rx.close()
-        except OSError:
-            pass
+        for s in (self.rx, self.tx):
+            try:
+                s.close()
+            except OSError:
+                pass
 
 
 if __name__ == "__main__":
-    if len(sys.argv) == 5 and sys.argv[1] == "send":
+    if len(sys.argv) in (5, 6) and sys.argv[1] == "send":
         try:
-            run_sender(int(sys.argv[2]), sys.argv[3], int(sys.argv[4]))
+            pace = (int(sys.argv[5]) if len(sys.argv) == 6
+                    else int(os.environ.get("LINUXPLAY_PACE_KBPS", "0") or "0"))
+            run_sender(int(sys.argv[2]), sys.argv[3], int(sys.argv[4]), pace_kbps=pace)
         except KeyboardInterrupt:
             pass
     else:
