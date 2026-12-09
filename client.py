@@ -2687,6 +2687,16 @@ class VideoWidgetGL(QOpenGLWidget):
             pass
 
     def initializeGL(self):
+        try:
+            def _gl_str(enum):
+                raw = glGetString(enum)
+                if isinstance(raw, (bytes, bytearray)):
+                    return raw.decode("utf-8", "replace")
+                return str(raw or "")
+            logging.info("OpenGL context: %s | %s | %s",
+                         _gl_str(GL_VENDOR), _gl_str(GL_RENDERER), _gl_str(GL_VERSION))
+        except Exception as e:
+            logging.warning("OpenGL context query failed: %s", e)
         glDisable(GL_DEPTH_TEST)
         glDisable(GL_DITHER)
         glClearColor(0.0, 0.0, 0.0, 1.0)
@@ -4183,23 +4193,24 @@ def main():
         if var.startswith(("MESA_", "LIBGL_", "__GL_", "QT_LOGGING", "vblank_mode")):
             del os.environ[var]
 
-    if IS_WINDOWS:
-        os.environ["QT_OPENGL"] = "angle"
-        os.environ["QT_ANGLE_PLATFORM"] = "d3d11"
-    else:
-        os.environ.setdefault("QT_OPENGL", "desktop")
-        if IS_LINUX:
-            # XCB-only integration hint: it is what drops the compositor's
-            # vblank wait on X11. macOS runs the Cocoa platform plugin.
-            os.environ.setdefault("QT_XCB_GL_INTEGRATION", "xcb_egl")
+    # VideoWidgetGL calls desktop PyOpenGL (opengl32.dll on Windows) with GLSL
+    # 1.20 and immediate-mode quads, which require a desktop OpenGL context.
+    # ANGLE creates an OpenGL ES (EGL/D3D11) context, leaving no current WGL
+    # context for PyOpenGL and raising GL_INVALID_OPERATION (1282) on the first
+    # GL call. setdefault still lets users force QT_OPENGL=software if needed.
+    os.environ.setdefault("QT_OPENGL", "desktop")
+    if IS_LINUX:
+        # XCB-only integration hint: it is what drops the compositor's
+        # vblank wait on X11. macOS runs Cocoa and Windows runs WGL.
+        os.environ.setdefault("QT_XCB_GL_INTEGRATION", "xcb_egl")
 
     fmt = QSurfaceFormat()
     fmt.setSwapInterval(0)
-    # Single buffering skips the swap wait on X11, but Cocoa composites the
-    # window through the WindowServer, so there a single-buffered surface is
-    # drawn straight to screen and flickers (QSurfaceFormat docs); macOS keeps
-    # the platform's double-buffered default and the swap interval of 0.
-    if not IS_MAC:
+    # Single buffering skips the swap wait on X11, but composited desktops
+    # (macOS WindowServer, Windows DWM) draw single-buffered surfaces straight
+    # to screen or lose hardware WGL pixel formats; keep their double-buffered
+    # default and the swap interval of 0.
+    if IS_LINUX:
         fmt.setSwapBehavior(QSurfaceFormat.SingleBuffer)
     QSurfaceFormat.setDefaultFormat(fmt)
 

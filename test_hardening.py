@@ -421,6 +421,15 @@ assert 'if host_state.session_epoch != st["epoch"]:' in inspect.getsource(host._
 ok("session changes reset the stream-restart backoff")
 
 
+# ── 15. Windows uses desktop OpenGL (not ANGLE) and double buffering ──
+assert 'os.environ["QT_OPENGL"] = "angle"' not in CLIENT_SRC, \
+    "ANGLE creates an ES context that breaks desktop PyOpenGL on Windows"
+assert 'os.environ.setdefault("QT_OPENGL", "desktop")' in CLIENT_SRC
+assert "if IS_LINUX:\n        fmt.setSwapBehavior(QSurfaceFormat.SingleBuffer)" in CLIENT_SRC, \
+    "SingleBuffer is X11-only; Windows DWM and macOS WindowServer stay double-buffered"
+ok("Windows client requests desktop OpenGL and keeps double buffering")
+
+
 print(f"\nALL {len(PASS)} HARDENING TESTS PASSED"
       + (f" ({len(SKIPPED)} skipped)" if SKIPPED else ""))
 if SKIPPED:
