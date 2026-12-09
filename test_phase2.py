@@ -34,39 +34,51 @@ def skip(name, why):
     print(f"  SKIP: {name} — {why}")
 
 
-# ── 1. AdaptiveController: VPN conservative start, ramp, backoff, FPS fallback ──
-ctrl = adaptive.AdaptiveController(max_kbps=20000, max_fps=60, net_mode="vpn", now=100.0)
-assert ctrl.target_kbps <= 10000 and ctrl.target_fps == 60, (ctrl.target_kbps, ctrl.target_fps)
+# ── 1. AdaptiveController: VPN conservative start, AWDL-spike immunity, soft ceiling, FPS fallback ──
+ctrl = adaptive.AdaptiveController(max_kbps=30000, max_fps=60, net_mode="vpn", now=100.0)
+assert ctrl.target_kbps <= 12000 and ctrl.target_fps == 60, (ctrl.target_kbps, ctrl.target_fps)
+
+# Single-packet Wi-Fi AWDL spike (135 ms RTT, 50 ms jitter, 0% loss) must NOT back off!
+t = 100.0
+before_k = ctrl.target_kbps
+ctrl.update(loss_pct=0.0, freeze_ms=0.0, rtt_ms=5.0, jitter_ms=2.0, now=t + 1.0)
+res_blip = ctrl.update(loss_pct=0.0, freeze_ms=0.0, rtt_ms=140.0, jitter_ms=50.0, now=t + 2.0)
+assert res_blip is None and ctrl.target_kbps == before_k, (res_blip, ctrl.target_kbps)
+res_after = ctrl.update(loss_pct=0.0, freeze_ms=0.0, rtt_ms=6.0, jitter_ms=48.0, now=t + 3.0)
+assert res_after is None and ctrl.target_kbps == before_k, (res_after, ctrl.target_kbps)
 
 # Clean link ramps smoothly back up toward max_kbps.
+t = 103.0
 ramped = False
-t = 100.0
-for _ in range(15):
-    t += 3.5
-    res = ctrl.update(loss_pct=0.0, freeze_ms=0.0, rtt_ms=25.0, jitter_ms=3.0, now=t)
-    if res and res[0] > 10000:
-        ramped = True
-assert ramped and ctrl.target_kbps > 14000, ctrl.target_kbps
-
-# Repeated severe loss cuts bitrate aggressively and steps FPS down 60 -> 45 -> 30.
-saw_45 = False
-saw_30 = False
 for _ in range(12):
-    t += 2.0
-    ctrl.update(loss_pct=3.5, freeze_ms=400.0, rtt_ms=110.0, jitter_ms=45.0, now=t)
-    if ctrl.target_fps == 45:
-        saw_45 = True
+    t += 9.0
+    res = ctrl.update(loss_pct=0.0, freeze_ms=0.0, rtt_ms=6.0, jitter_ms=2.0, now=t)
+    if res and res[0] > 12000:
+        ramped = True
+assert ramped and ctrl.target_kbps >= 24000, ctrl.target_kbps
+
+# Real loss establishes a soft ceiling so we don't slam back into 30M immediately.
+t += 2.5
+ctrl.update(loss_pct=5.0, freeze_ms=150.0, rtt_ms=15.0, jitter_ms=5.0, now=t)
+assert ctrl._soft_cap_kbps < 30000, ctrl._soft_cap_kbps
+
+# Repeated severe loss cuts bitrate aggressively and steps FPS down only below 4.5M -> 2.8M.
+saw_30 = False
+for _ in range(14):
+    t += 2.5
+    ctrl.update(loss_pct=5.0, freeze_ms=400.0, rtt_ms=150.0, jitter_ms=45.0, now=t)
+    if ctrl.target_kbps >= 5000:
+        assert ctrl.target_fps == 60, f"must keep 60 fps above 5M, got {ctrl.target_fps} at {ctrl.target_kbps}"
     if ctrl.target_fps == 30:
         saw_30 = True
-assert ctrl.target_kbps <= 4000, ctrl.target_kbps
-assert saw_30, f"expected FPS fallback to 30, got {ctrl.target_fps} (saw_45={saw_45})"
+assert ctrl.target_kbps <= 2800 and saw_30, (ctrl.target_kbps, ctrl.target_fps)
 
 # Sustained clean link recovers bitrate and FPS back to 60 with hysteresis.
-for _ in range(30):
-    t += 3.5
-    ctrl.update(loss_pct=0.0, freeze_ms=0.0, rtt_ms=25.0, jitter_ms=2.0, now=t)
+for _ in range(25):
+    t += 9.0
+    ctrl.update(loss_pct=0.0, freeze_ms=0.0, rtt_ms=6.0, jitter_ms=2.0, now=t)
 assert ctrl.target_kbps >= 15000 and ctrl.target_fps == 60, (ctrl.target_kbps, ctrl.target_fps)
-ok("AdaptiveController: conservative VPN start, AIMD backoff, 60->45->30 FPS fallback, clean recovery")
+ok("AdaptiveController: AWDL spike immunity, soft ceiling, 60 fps held >=5M, clean recovery")
 
 
 # ── 2. Host PLI + FEEDBACK dispatch to live StreamThread ──
