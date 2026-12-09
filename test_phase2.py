@@ -196,7 +196,7 @@ else:
     )
     assert cmd is not None
 
-    decoded = {"frames": 0, "keys": 0}
+    decoded = {"frames": 0, "keys": 0, "gaps_ms": []}
     progress_store = {}
     stop_dec = threading.Event()
     got_five = threading.Event()
@@ -211,15 +211,20 @@ else:
             vs = next(s for s in box.streams if s.type == "video")
             c = client.StreamCounters()
             g = client._KeyframeGate(c, codec=vs.codec_context.name)
+            last_t = 0.0
             for frame in client._counted_decode(box, c, gate=g, video=0):
                 if stop_dec.is_set():
                     break
                 assert not frame.is_corrupt
+                now = time.monotonic()
+                if last_t and decoded["frames"] >= 2:
+                    decoded["gaps_ms"].append((now - last_t) * 1000.0)
+                last_t = now
                 decoded["frames"] += 1
                 decoded["keys"] = c.keyframes
                 if decoded["frames"] >= 5:
                     got_five.set()
-                if decoded["frames"] >= 25 and decoded["keys"] >= 2:
+                if decoded["frames"] >= 35 and decoded["keys"] >= 2:
                     break
         finally:
             box.close()

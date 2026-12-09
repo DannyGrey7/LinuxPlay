@@ -24,6 +24,7 @@ import json
 import os
 import shutil
 import signal
+import socket
 import subprocess
 import sys
 import threading
@@ -142,9 +143,11 @@ def _run(args) -> int:
     enc_elem = "vah265enc" if is_hevc else "vah264enc"
     parse_elem = "h265parse" if is_hevc else "h264parse"
 
-    # Keep alignment aligned with pkt_size (each TS packet is 188 bytes) so UDP
-    # datagrams never exceed the negotiated path MTU (6 * 188 = 1128 on Tailscale).
-    ts_alignment = max(1, min(7, int(args.pkt_size) // 188))
+    # Use `alignment=-1` so mpegtsmux flushes every frame immediately instead of
+    # holding small P-frames across frame boundaries (alignment=6 caused 33-51 ms
+    # clumps on 39% of frames). The appsink callback then slices each flushed
+    # frame into exact <=pkt_size (multiple of 188B) UDP datagrams.
+    ts_pkt = max(188, (int(args.pkt_size) // 188) * 188)
     bitrate_kbps = max(500, int(args.bitrate_kbps))
     cpb_kb = max(500, bitrate_kbps // 2)
     fps = max(1, int(args.fps))
@@ -169,18 +172,48 @@ def _run(args) -> int:
         f"cpb-size={cpb_kb} b-frames=0 key-int-max={args.gop} "
         f"num-slices={args.slices} target-usage=6 ! "
         f"{parse_elem} name=parse config-interval=-1 ! "
-        f"mpegtsmux alignment={ts_alignment} ! "
-        f"udpsink host={args.dest_host} port={args.dest_port} "
-        f"sync=false async=false buffer-size=4194304"
+        f"mpegtsmux alignment=-1 ! "
+        f"appsink name=sink sync=false emit-signals=true"
     )
 
     pipeline = Gst.parse_launch(desc)
     enc = pipeline.get_by_name("enc")
     rate = pipeline.get_by_name("rate")
     parse = pipeline.get_by_name("parse")
-    if enc is None or rate is None or parse is None:
+    sink = pipeline.get_by_name("sink")
+    if enc is None or rate is None or parse is None or sink is None:
         sys.stderr.write("gst_encoder: failed to build pipeline elements\n")
         return 2
+
+    family = socket.AF_INET6 if ":" in args.dest_host else socket.AF_INET
+    udp_sock = socket.socket(family, socket.SOCK_DGRAM)
+    try:
+        udp_sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 4 << 20)
+    except OSError:
+        pass
+    dest = (args.dest_host, int(args.dest_port))
+
+    def _on_sample(appsink):
+        sample = appsink.emit("pull-sample")
+        if sample is None:
+            return Gst.FlowReturn.OK
+        buf = sample.get_buffer()
+        if buf is None:
+            return Gst.FlowReturn.OK
+        ok, mapinfo = buf.map(Gst.MapFlags.READ)
+        if ok:
+            try:
+                mv = memoryview(mapinfo.data)
+                for off in range(0, len(mv), ts_pkt):
+                    try:
+                        udp_sock.sendto(mv[off:off + ts_pkt], dest)
+                    except OSError:
+                        pass
+            finally:
+                buf.unmap(mapinfo)
+        return Gst.FlowReturn.OK
+
+    sink.connect("new-sample", _on_sample)
 
     stop_ev = threading.Event()
     stats_lock = threading.Lock()
@@ -318,6 +351,10 @@ def _run(args) -> int:
     finally:
         stop_ev.set()
         pipeline.set_state(Gst.State.NULL)
+        try:
+            udp_sock.close()
+        except Exception:
+            pass
     return exit_code
 
 

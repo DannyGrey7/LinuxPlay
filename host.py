@@ -525,6 +525,8 @@ class HostState:
         self.streams_net_mode = None   # net_mode the running streams were built for
         self.last_rtt_ms = 0.0
         self.last_jitter_ms = 0.0
+        self.last_rtt_seq = 0
+        self._fb_rtt_seq = 0
         self.encoder_stats = {}    # stream name -> latest ffmpeg -progress values
         self.current_fps = 0.0
         self.audio_source = None   # PulseAudio source the audio encoder captures
@@ -913,6 +915,7 @@ def _handle_pong(msg: str, peer_ip: str, now: float) -> bool:
         if 0.0 <= rtt < 60000.0:
             prev = host_state.last_rtt_ms
             host_state.last_rtt_ms = rtt
+            host_state.last_rtt_seq += 1
             if prev > 0.0:
                 host_state.last_jitter_ms = (0.8 * host_state.last_jitter_ms
                                              + 0.2 * abs(rtt - prev))
@@ -3363,10 +3366,14 @@ def _handle_feedback(loss_pct: float, freeze_ms: float, rx_kbps: float):
     ctrl = host_state.adaptive_ctrl
     if ctrl is None:
         return
+    # Only pass RTT when a fresh PONG arrived since the last feedback tick, so
+    # one 1-second Wi-Fi scan spike isn't counted twice across 500 ms ticks.
+    fresh_rtt = host_state.last_rtt_ms if host_state.last_rtt_seq != host_state._fb_rtt_seq else 0.0
+    host_state._fb_rtt_seq = host_state.last_rtt_seq
     res = ctrl.update(
         loss_pct=loss_pct,
         freeze_ms=freeze_ms,
-        rtt_ms=host_state.last_rtt_ms,
+        rtt_ms=fresh_rtt,
         jitter_ms=host_state.last_jitter_ms,
         rx_kbps=rx_kbps,
     )
