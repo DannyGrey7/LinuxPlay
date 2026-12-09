@@ -144,6 +144,23 @@ finally:
     client._decode_packet_sw = orig_sw
 ok("VideoToolbox single-GOP CPU rescue decodes rejected GOP in SW and restores HW at next keyframe")
 
+# 7b. _AccessUnit supports bytes() so single-GOP rescue works on >200 KB keyframes too.
+class _DummyPiece:
+    stream = None
+    pts = 0
+    dts = 0
+    time_base = None
+    is_corrupt = False
+    is_keyframe = True
+    def __init__(self, data):
+        self._b = data
+    def __bytes__(self):
+        return self._b
+
+au = client._AccessUnit([_DummyPiece(b"\x00\x00\x01\x40abc"), _DummyPiece(b"def")])
+assert bytes(au) == b"\x00\x00\x01\x40abcdef", bytes(au)
+ok("_AccessUnit implements __bytes__ for VideoToolbox single-GOP rescue on oversized keyframes")
+
 # 8. _PcmQueue applies fade-in/out on real-sized audio buffers without breaking tiny unit tests.
 q = client._PcmQueue(target=1920, limit=7680)
 loud = struct.pack("<h", 10000) * (1920 // 2)

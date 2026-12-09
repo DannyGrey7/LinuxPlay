@@ -1689,6 +1689,9 @@ class _AccessUnit:
     def head(self, n):
         return self._data[:n]
 
+    def __bytes__(self):
+        return self._data
+
     def decode(self):
         pkt = av.Packet(self._data)
         pkt.pts, pkt.dts, pkt.time_base = self.pts, self.dts, self.time_base
@@ -1941,6 +1944,26 @@ def _counted_decode(container, counters, gate=None, hw_rescue=False, codec_name=
                 produced += 1
                 counters.frames += 1
                 yield frame
+            if (not produced and hw_rescue and key and codec_name
+                    and not getattr(packet, "is_corrupt", False)):
+                # VideoToolbox can also reject a valid keyframe by returning []
+                # (-12909) instead of raising; rescue this GOP in software too.
+                try:
+                    sw_ctx_holder[0] = None
+                    sw_frames = _decode_packet_sw(sw_ctx_holder, codec_name, packet)
+                except Exception:
+                    sw_frames = []
+                if sw_frames:
+                    sw_gop_active = True
+                    counters.sw_rescued_gops += 1
+                    if counters.sw_rescued_gops == 1 or counters.sw_rescued_gops % 20 == 0:
+                        logging.info("Hardware decoder returned empty on a valid keyframe — "
+                                     "decoded this GOP in software (rescued %d GOPs).",
+                                     counters.sw_rescued_gops)
+                    for frame in sw_frames:
+                        produced += 1
+                        counters.frames += 1
+                        yield frame
         if size and not produced and gate is not None and not gate.waiting:
             # Slice threading returns a frame per packet, so nothing back
             # means the decoder refused it — a whole frame lost without a
