@@ -7,22 +7,23 @@
 
 ## 1. Gist & Goal
 
-Danny's Python fork (`stabilize` @ `054f7d8`) is now a working daily driver for streaming **doggoos** (KDE Plasma 6 Wayland, RX 7800 XT) to **macbook-air** (M1 MacBook Air, macOS) over **Tailscale**. Long-term, migrating to **Rust** (potentially with **GPUI** for the client/launcher UI) solves the structural ceilings Python cannot cleanly cross:
+Danny's Python fork (`stabilize` @ `b479026`) is now a working daily driver for streaming **doggoos** (KDE Plasma 6 Wayland, RX 7800 XT) to **macbook-air** (M1 MacBook Air, macOS) and a **Windows client** over **Tailscale** (LAN and Internet). Long-term, migrating to **Rust** (potentially with **GPUI** for the client/launcher UI) solves the structural ceilings Python cannot cleanly cross:
 
 - **Transport ceiling:** Python's UDP MPEG-TS + `seqrelay.py` has no packet retransmission (NACK/ARQ), no real congestion control (GCC/TWCC), and no built-in transport encryption. Over Internet Tailscale / DERP / noisy Wi-Fi, any dropped packet still forces a keyframe wait.
-- **Process/runtime fragility:** The Python stack juggles 4+ processes (`host.py`, `gst_encoder.py`, `seqrelay.py`, `ffmpeg` audio) plus PyQt5/SIP C-extension threading traps (e.g., the Dec 2026 SIP `bsearch` SIGSEGV and QtMultimedia non-QThread warnings) and Python GIL jitter.
-- **Zero-copy client rendering:** The current macOS client downloads VideoToolbox frames to CPU memory (NV12) and uploads them back to OpenGL textures. A Rust + **GPUI** client can feed VideoToolbox `CVPixelBuffer` (`IOSurface`) straight into GPUI's Metal `surface` element with **zero CPU frame copies**.
+- **Process/runtime fragility:** The Python stack juggles 4+ processes (`host.py`, `gst_encoder.py`, `seqrelay.py`, `ffmpeg` audio) plus PyQt5/SIP/PyOpenGL cross-platform traps (e.g., the Dec 2026 macOS SIP `bsearch` SIGSEGV, QtMultimedia non-QThread warnings, and Windows ANGLE-vs-desktop-OpenGL `GL_INVALID_OPERATION` crashes) and Python GIL jitter.
+- **Zero-copy client rendering:** The current clients download hardware-decoded frames to CPU memory (NV12 from VideoToolbox on macOS / `d3d11va` on Windows) and upload them back to OpenGL textures. A Rust + **GPUI** (or `wgpu`) client can keep frames on the GPU (`CVPixelBuffer`/`IOSurface` → Metal on macOS, `ID3D11Texture2D` → DirectX 11 on Windows) with **zero CPU frame copies**.
 
 ---
 
 ## 2. Current Setup & Non-Negotiable Baseline (Must Not Regress)
 
-Any Rust replacement must match or beat what the Python fork (`054f7d8`) already achieves on Danny's actual hardware:
+Any Rust replacement must match or beat what the Python fork (`b479026`) already achieves on Danny's actual hardware:
 
 | Machine | Specs & Environment |
 |---|---|
 | **Host (`doggoos`)** | CachyOS Linux, KDE Plasma 6.8 Wayland, AMD RX 7800 XT (`renderD128`), 16 cores, 4K@60 HDMI-A-2 at 175% scale (`2194x1234` logical), wired gigabit, Tailscale. Runs alongside **WiVRn + WayVR** (VR overlay capturing same screen) and **Parsec** (`parsecd` sharing GPU video encoder). Runs under systemd user service `app-linuxplay\x2dhost@autostart.service` (`Restart=on-failure`). |
 | **Client (`macbook-air`)** | M1 MacBook Air, macOS, Wi-Fi (often noisy channel 157 + macOS `awdl0` scans), Tailscale (Direct LAN at home, Direct WAN or DERP relay over Internet). |
+| **Client (Windows)** | Windows (`win32`, `d3d11va` HW H.265 decode), connects remotely over Internet Tailscale (`vpn` mode, 1280 MTU). Requires desktop OpenGL + double buffering in Python (`108df46`). |
 
 ### Hard-Won Lessons Learned (Oct–Dec 2026 Audits — Do Not Re-Introduce!)
 1. **KWin 6.8 SHM screencast caps at 12–30 fps (`docs/audit/2026-11-framerate.md`):** Host PipeWire capture **must negotiate DMA-BUF** (`vapostproc` / `memory:VAMemory`) directly into `vah265enc` so KWin never does 4K `glReadnPixels` on its main thread. (Upstream Rust v2 currently forces SHM `video/x-raw` and re-introduces this cap!)
@@ -35,6 +36,8 @@ Any Rust replacement must match or beat what the Python fork (`054f7d8`) already
 6. **PLI keyframe-on-demand + VideoToolbox `-12909` rescue:** Client requests an IDR on unrecoverable loss (250 ms rate-limit); if VideoToolbox intermittently rejects an intact keyframe (`-12909`), decode that single GOP on CPU (or recover via PLI) without tearing down the session.
 7. **macOS input & shortcuts:** `⌘` maps to Linux `Ctrl` on host; **never** bind a macOS menu shortcut like `⌘⇧M` (it steals Discord's `Ctrl+Shift+M` from the host).
 8. **Auto-reconnect + sleep/wake + pause on display sleep:** Brief Wi-Fi/DERP flaps must recover automatically without closing the window; pausing capture while the MacBook display sleeps saves gigabytes over Tailscale WAN.
+9. **Never arm streams or liveness timers before interactive pairing completes (`b479026`):** Starting capture and a 10 s heartbeat timeout before a 45 s local GUI pairing-approval dialog finishes kills the session before the remote client even receives `OK`, leaving it stuck on "Waiting for video". Reserve the slot (`pin_pairing_pending`), complete approval/cert issuance first, and only start streams and liveness timers right as the handshake reply is sent. Also avoid requiring someone at `doggoos` for remote connects (`--unattended` / pre-paired certs).
+10. **Windows client rendering & platform isolation (`fe8592c`, `108df46`):** Never import Unix-only modules (`fcntl`/`hostlock`) unconditionally in shared launcher/client code, never mix ANGLE/GLES contexts with desktop OpenGL calls, and keep composited desktops (macOS WindowServer, Windows DWM) double-buffered—or better yet, use native Metal (macOS) and DirectX 11 (Windows) in Rust.
 
 ---
 
@@ -67,8 +70,8 @@ crates/
   proto/         # Wire messages (signalling, control, input, clipboard, file, probe, stats)
   net/           # Transport (str0m WebRTC or QUIC/RTP), mTLS + cert pinning + SPAKE2 + Tailscale discovery
   host/          # Linux daemon (Wayland portal DMA-BUF + GStreamer VAAPI/NVENC, PipeWire audio watcher, systemd)
-  client-core/   # UI-agnostic client engine (transport, VideoToolbox/VAAPI decode, cpal audio ring buffer, stats)
-  client-gpui/   # GPUI desktop app (launcher, Link Checker, zero-copy video surface, F1 stats overlay, macOS menu)
+  client-core/   # UI-agnostic client engine (transport, VideoToolbox/D3D11VA/VAAPI decode, cpal audio ring buffer, stats)
+  client-gpui/   # GPUI desktop app (launcher, Link Checker, GPU video surface, F1 stats overlay, macOS/Windows menus)
 ```
 Splitting `client-core` from `client-gpui` keeps the UI framework swappable and lets headless probe/integration tests run without Metal/Cocoa/Wayland.
 
@@ -83,7 +86,7 @@ Splitting `client-core` from `client-gpui` keeps the UI framework swappable and 
 - **GPUI risks & trade-offs to weigh against alternatives:**
   1. **API churn:** `gpui` follows Zed's rapid development cadence — pin an exact git revision / release tag in `Cargo.toml`.
   2. **Key capture on macOS:** GPUI's action/keymap layer must not intercept `Cmd` combinations when the stream view is focused; raw `NSEvent`/GPUI keydown events must map Carbon keycodes → Linux evdev codes cleanly (`Cmd` ↔ `Ctrl`, F1 local overlay toggle, no `⌘⇧M` hijacking).
-  3. **Linux client parity:** GPUI's Linux backend uses Blade/Vulkan; check whether `gpui::surface` supports DMA-BUF import on Linux if Danny ever wants a Linux client too (or only macOS client is needed).
+  3. **Windows & Linux client parity:** GPUI's Windows backend uses DirectX 11 and Linux uses Blade/Vulkan. Verify in Milestone 0 whether `gpui::surface` supports zero-copy GPU textures on Windows (`ID3D11Texture2D` from `d3d11va` / Media Foundation) and Linux (DMA-BUF), or if Windows needs a D3D11 staging/upload path (vs. `wgpu`, which gives uniform cross-platform shader YUV→RGB rendering).
   4. **Compile times:** Large workspace dependency graph (30–60 s clean build; fast incremental).
 - **UI Alternatives (for Round 2 comparison):**
   - **GPUI** (Recommended if Danny wants a sleek, unified Rust UI with native macOS `CVPixelBuffer` Metal surfaces).
@@ -130,9 +133,9 @@ Keep the Python fork (`stabilize`) running untouched as the daily driver until R
    - **Green-field Rust workspace (same repo, new branch)** — cleanest layout, no upstream baggage, more upfront boilerplate (~1–2 weeks extra).
    - **Separate new repository** — clean break from the Python fork's git history.
 2. **Client platforms to support:**
-   - *(Recommended)* **macOS first (M1 Apple Silicon), Linux secondary** — matches your actual setup and lets us optimize VideoToolbox + Metal `CVPixelBuffer` first without blocking on Linux Vulkan surface parity.
-   - **macOS + Linux equally from day 1** — ensures Linux-to-Linux works alongside macOS.
-   - **macOS + Linux + Windows** — broadest reach, highest platform testing cost.
+   - *(Recommended)* **macOS + Windows first, Linux secondary** — matches your real daily-driver clients (`macbook-air` + remote Windows over Tailscale); validate both Metal (`CVPixelBuffer`) and DirectX 11 (`d3d11va`) rendering in Milestone 0.
+   - **macOS first (M1 Apple Silicon), Windows + Linux secondary** — fastest path to Metal `CVPixelBuffer` zero-copy on M1; keeps Python fork for Windows until Windows Rust client catches up.
+   - **macOS + Windows + Linux equally from day 1** — broadest reach, highest platform testing cost.
 3. **Protocol compatibility with the Python fork:**
    - *(Recommended)* **Clean break (Rust-to-Rust only), keep Python fork installed side-by-side during migration** — lets us adopt WebRTC (`str0m`) + mTLS + NACK cleanly without legacy UDP MPEG-TS constraints.
    - **Wire-compatible with Python host/client** — lets you migrate one side first, but locks us out of WebRTC NACK/TWCC until both sides switch.
@@ -148,10 +151,10 @@ Keep the Python fork (`stabilize`) running untouched as the daily driver until R
    - *(Recommended)* **WebRTC (`str0m`) over Tailscale (host candidates + ICE restart + auto-reconnect)** — built-in NACK retransmits (huge win for your Mac's Wi-Fi/AWDL drops!), TWCC BWE, DTLS, PLI.
    - **WebRTC (`str0m`) + optional STUN/TURN** — works even outside Tailscale, adds NAT/relay complexity.
    - **QUIC (`quinn` datagrams + streams)** — single UDP port + seamless roaming, but we build NACK/BWE ourselves.
-3. **macOS video decoder integration:**
-   - *(Recommended)* **Direct Apple VideoToolbox (`VTDecompressionSession` → `CVPixelBuffer`) + FFmpeg SW single-GOP fallback** — lightest runtime (no Homebrew GStreamer on Mac), direct zero-copy `CVPixelBuffer` into GPUI Metal, cleanest `-12909` handling.
-   - **FFmpeg (`ffmpeg-next` with `videotoolbox` hwframes)** — handles both HW and SW fallback via one library; heavier build dependency.
-   - **GStreamer (`vtdec_hw`)** — matches host's media stack, but heavy Homebrew GStreamer bundle on macOS.
+3. **Client video decoder integration (macOS + Windows):**
+   - *(Recommended)* **FFmpeg (`ffmpeg-next` with `videotoolbox` on macOS, `d3d11va` on Windows, SW fallback on both)** — single cross-platform decode pipeline if supporting both macOS and Windows from v1; still exposes native `CVPixelBuffer` / `ID3D11Texture2D` hwframes for zero-copy rendering.
+   - **Direct OS APIs (VideoToolbox `VTDecompressionSession` on macOS + Media Foundation/D3D11 on Windows) + FFmpeg SW single-GOP fallback** — lightest runtime (no bundled FFmpeg/GStreamer for HW decode), cleanest `-12909` handling, more per-OS FFI code.
+   - **GStreamer (`vtdec_hw` / `d3d11h265dec`)** — matches host's media stack, but heavy runtime bundles on macOS and Windows.
 4. **Host capture & audio stack:**
    - *(Recommended)* **Keep GStreamer (`pipewiresrc` DMA-BUF → `vapostproc` → `vah265enc`/`vaav1enc`) + PipeWire/PulseAudio default-sink watcher (isolated from video)** — already proven at 60 fps with VR on doggoos; add AV1 option if M1/future client supports it (note: M1 has HW H.265/H.264 decode, **no** HW AV1 decode — M3+ has AV1).
    - **Direct PipeWire + VAAPI/FFmpeg in Rust (no GStreamer)** — fewer runtime deps, much higher implementation effort.
@@ -170,14 +173,14 @@ Keep the Python fork (`stabilize`) running untouched as the daily driver until R
    - *(Recommended)* **Pinned certs + SPAKE2 PIN first-pair + `--unattended` default on `doggoos` (Tailscale-only bind)** — zero approval popups when connecting from your own paired Mac, still cryptographically authenticated.
    - **Require host approval popup on every connect** (upstream's default unless `--unattended`).
 3. **Packaging & deployment:**
-   - *(Recommended)* **Single native binaries (`linuxplay-host` under systemd on doggoos, signed/ad-hoc `.app` bundle on macOS)** — fast launch from Spotlight/Dock, proper macOS permissions (Accessibility/Input) and power/sleep notifications.
+   - *(Recommended)* **Single native binaries (`linuxplay-host` under systemd on doggoos, signed/ad-hoc `.app` bundle on macOS, standalone `.exe` on Windows)** — fast launch from Spotlight/Start Menu, proper OS permissions (macOS Accessibility, Windows Firewall prompt) and sleep notifications.
    - **CLI / `./run.sh` cargo launch** — simplest during active dev.
 
 ---
 
 ## 7. Cutover Verification Gates (Before Retiring the Python Fork)
 
-Do not replace the Python fork as daily driver until every gate passes on the real `doggoos` ↔ `macbook-air` link:
+Do not replace the Python fork as daily driver until every gate passes on the real `doggoos` ↔ `macbook-air` (and Windows, if in v1 scope) links:
 
 1. **60 fps under load:** Steady 60.0 fps capture & render at `2194x1234` with **WayVR + WiVRn active** on `doggoos` (confirms DMA-BUF zero-copy, no KWin SHM fallback).
 2. **Zero-copy Mac render & low CPU:** M1 MacBook client <15% total CPU at 60 fps (`CVPixelBuffer` → Metal `gpui::surface`), 0 frame-clumping bursts on calm link.
