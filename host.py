@@ -478,6 +478,7 @@ class HostState:
     def __init__(self):
         self.video_threads = {}
         self.session_active = False
+        self.pin_pairing_pending = False
         self.authed_client_ip = None
         self.pin_code = None
         self.pin_expiry = 0.0
@@ -814,7 +815,7 @@ def _gen_pin(length=PIN_LENGTH):
 def pin_rotate_if_needed(force=False):
     now = time.time()
     with host_state.pin_lock:
-        if host_state.session_active:
+        if host_state.session_active or host_state.pin_pairing_pending:
             return
         if force or not host_state.pin_code or now >= host_state.pin_expiry:
             host_state.pin_code = _gen_pin()
@@ -3123,7 +3124,7 @@ def _handle_certfp_handshake(conn, peer_ip, fp_hex, encoder_str, caps=frozenset(
                          "previous session.", peer_ip)
             end_session("replaced by a new connection from the same device")
         with host_state.pin_lock:
-            if host_state.session_active:
+            if host_state.session_active or host_state.pin_pairing_pending:
                 _send_and_close(conn, b"BUSY:ACTIVESESSION")
                 return
             reply = _begin_session_locked(peer_ip, encoder_str, cert_fp=fp_hex, caps=caps)
@@ -3145,19 +3146,36 @@ def _handle_pin_handshake(conn, parts, peer_ip, encoder_str, raw=""):
         _send_and_close(conn, b"FAIL:BADPIN")
         return
 
-    reply = None
+    pin_accepted = False
+    busy = False
     with host_state.pin_lock:
         expected = str(host_state.pin_code or "")
         guess_ok = (bool(expected) and isinstance(provided_pin, str)
                     and provided_pin.isascii() and provided_pin.isdigit()
                     and len(provided_pin) == PIN_LENGTH
                     and hmac.compare_digest(provided_pin, expected))
-        if (not host_state.session_active
-                and guess_ok
-                and time.time() < host_state.pin_expiry):
-            reply = _begin_session_locked(peer_ip, encoder_str, caps=_client_caps(raw))
+        if host_state.session_active or host_state.pin_pairing_pending:
+            busy = True
+        elif guess_ok and time.time() < host_state.pin_expiry:
+            # Consume the PIN and reserve the slot, but wait until pairing
+            # approval (up to 45 s) finishes before starting the session and
+            # arming the 10 s heartbeat timeout. Starting early kills the
+            # session before the client even receives the OK reply.
+            host_state.pin_expiry = 0
+            host_state.pin_pairing_pending = True
+            pin_accepted = True
 
-    if reply is not None:
+    if not pin_accepted:
+        if busy:
+            logging.warning(f"[AUTH] {peer_ip} attempted reuse of consumed PIN (session active).")
+            _send_and_close(conn, b"BUSY:ACTIVESESSION")
+        else:
+            logging.warning(f"[AUTH] Rejected {peer_ip}: invalid or expired PIN.")
+            _send_and_close(conn, b"FAIL:BADPIN")
+            _pin_note_failure(peer_ip)
+        return
+
+    try:
         _pin_clear_failures(peer_ip)
         logging.info(f"[AUTH] Client {peer_ip} authenticated — PIN invalidated and rotation paused.")
 
@@ -3171,13 +3189,11 @@ def _handle_pin_handshake(conn, parts, peer_ip, encoder_str, raw=""):
         # Signing a client key mints a long-lived credential, so the local user
         # confirms it when a GUI is up (headless hosts auto-approve). A client
         # that already holds a certificate never reaches this path.
+        pairing_declined = False
         if keyreq_b64 and not request_pair_approval(peer_ip):
             logging.warning(f"[AUTH] Pairing declined for {peer_ip}; session stays PIN-only.")
-            _send_and_close(conn, reply.encode("utf-8"))
-            set_status(f"Client: {host_state.client_ip} (pairing declined)")
-            set_pin_display(f"Session live: {peer_ip} — PIN paused")
-            return
-        if keyreq_b64:
+            pairing_declined = True
+        elif keyreq_b64:
             issued = _issue_client_cert(client_name="linuxplay-client",
                                         export_hint_ip=peer_ip, public_key_pem=keyreq_b64)
             if issued:
@@ -3188,19 +3204,25 @@ def _handle_pin_handshake(conn, parts, peer_ip, encoder_str, raw=""):
                 _issue_client_cert(client_name="linuxplay-client", export_hint_ip=peer_ip)
         else:
             _issue_client_cert(client_name="linuxplay-client", export_hint_ip=peer_ip)
+
+        with host_state.pin_lock:
+            host_state.pin_pairing_pending = False
+            reply = _begin_session_locked(peer_ip, encoder_str, caps=_client_caps(raw))
+
+        if pairing_declined:
+            _send_and_close(conn, reply.encode("utf-8"))
+            set_status(f"Client: {host_state.client_ip} (pairing declined)")
+            set_pin_display(f"Session live: {peer_ip} — PIN paused")
+            return
+
         threading.Thread(target=lambda: pin_rotate_if_needed(force=True), daemon=True).start()
         _send_and_close(conn, (reply + cert_line).encode("utf-8"))
         set_status(f"Client: {host_state.client_ip}")
         set_pin_display(f"Session live: {peer_ip} — PIN paused")
         logging.info(f"Client {peer_ip} handshake complete (PIN locked).")
-    else:
-        if host_state.session_active:
-            logging.warning(f"[AUTH] {peer_ip} attempted reuse of consumed PIN (session active).")
-            _send_and_close(conn, b"BUSY:ACTIVESESSION")
-        else:
-            logging.warning(f"[AUTH] Rejected {peer_ip}: invalid or expired PIN.")
-            _send_and_close(conn, b"FAIL:BADPIN")
-            _pin_note_failure(peer_ip)
+    finally:
+        with host_state.pin_lock:
+            host_state.pin_pairing_pending = False
 
 def _handle_probe_request(conn, parts, peer_ip):
     """Run a bounded, authenticated ~1.5 s UDP bandwidth probe for a client."""

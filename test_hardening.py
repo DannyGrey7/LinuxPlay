@@ -430,6 +430,75 @@ assert "if IS_LINUX:\n        fmt.setSwapBehavior(QSurfaceFormat.SingleBuffer)" 
 ok("Windows client requests desktop OpenGL and keeps double buffering")
 
 
+# ── 16. PIN pairing waits for approval before starting the session/heartbeat ──
+_obs = {}
+_orig_approve = host.request_pair_approval
+_saved_state = (
+    host.host_state.session_active,
+    host.host_state.pin_pairing_pending,
+    host.host_state.client_ip,
+    host.host_state.authed_client_ip,
+    host.host_state.pin_code,
+    host.host_state.pin_expiry,
+    host.host_state.last_pong_ts,
+)
+try:
+    host.host_state.session_active = False
+    host.host_state.pin_pairing_pending = False
+    host.host_state.client_ip = None
+    host.host_state.authed_client_ip = None
+    host.host_state.pin_code = "123456"
+    host.host_state.pin_expiry = time.time() + 60.0
+
+    def _slow_decline(peer_ip):
+        _obs["during_active"] = host.host_state.session_active
+        _obs["during_pending"] = host.host_state.pin_pairing_pending
+        _obs["during_client_ip"] = host.host_state.client_ip
+        # A concurrent PIN attempt while approval is pending must get BUSY.
+        c1, c2 = socket.socketpair()
+        try:
+            host._handle_pin_handshake(c1, ["HELLO", "123456"], "192.0.2.88", "h.265",
+                                       raw="HELLO 123456\n")
+            _obs["concurrent_reply"] = c2.recv(256).decode("utf-8", "replace")
+        finally:
+            c2.close()
+        time.sleep(0.05)
+        _obs["after_wait_ts"] = time.monotonic()
+        return False
+
+    host.request_pair_approval = _slow_decline
+    s1, s2 = socket.socketpair()
+    try:
+        raw_req = "HELLO 123456 RTP\nKEYREQ ZmFrZS1rZXk=\n"
+        host._handle_pin_handshake(s1, ["HELLO", "123456", "RTP"], "192.0.2.77",
+                                   "h.265", raw=raw_req)
+        reply = s2.recv(4096).decode("utf-8", "replace")
+    finally:
+        s2.close()
+
+    assert _obs["during_active"] is False, "session must stay inactive during pairing prompt"
+    assert _obs["during_pending"] is True, "slot must be reserved during pairing prompt"
+    assert _obs["during_client_ip"] is None, "heartbeat must not arm during pairing prompt"
+    assert _obs["concurrent_reply"] == "BUSY:ACTIVESESSION", _obs["concurrent_reply"]
+    assert reply.startswith("OK:h.265:"), reply
+    assert host.host_state.session_active is True
+    assert host.host_state.pin_pairing_pending is False
+    assert host.host_state.last_pong_ts >= _obs["after_wait_ts"], \
+        "heartbeat clock must start when OK is sent, not before pairing approval"
+finally:
+    host.request_pair_approval = _orig_approve
+    (
+        host.host_state.session_active,
+        host.host_state.pin_pairing_pending,
+        host.host_state.client_ip,
+        host.host_state.authed_client_ip,
+        host.host_state.pin_code,
+        host.host_state.pin_expiry,
+        host.host_state.last_pong_ts,
+    ) = _saved_state
+ok("PIN pairing waits for approval before arming streams and the heartbeat timer")
+
+
 print(f"\nALL {len(PASS)} HARDENING TESTS PASSED"
       + (f" ({len(SKIPPED)} skipped)" if SKIPPED else ""))
 if SKIPPED:
