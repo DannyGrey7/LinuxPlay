@@ -26,6 +26,16 @@ from PyQt5.QtWidgets import (QApplication, QMainWindow, QMessageBox, QOpenGLWidg
 from PyQt5.QtCore import QThread, pyqtSignal, Qt, QTimer, QRectF
 from PyQt5.QtGui import QSurfaceFormat, QPainter, QPen, QColor, QFont, QPainterPath
 
+# Pre-import QtMultimedia on the main thread: importing a PyQt5 C extension
+# inside a background thread mutates SIP's global type table while the main
+# thread searches it (sip_api_find_type -> bsearch -> SIGSEGV on macOS).
+try:
+    from PyQt5.QtMultimedia import QAudio, QAudioDeviceInfo, QAudioFormat, QAudioOutput
+    _QT_MULTIMEDIA_ERR = None
+except ImportError as _qt_mm_err:
+    QAudio = QAudioDeviceInfo = QAudioFormat = QAudioOutput = None
+    _QT_MULTIMEDIA_ERR = _qt_mm_err
+
 from OpenGL.GL import *
 
 import seqrelay
@@ -1258,10 +1268,8 @@ class _BuiltinAudio:
 
     # ── playing ──
     def _play(self):
-        try:
-            from PyQt5.QtMultimedia import QAudio, QAudioDeviceInfo, QAudioFormat, QAudioOutput
-        except ImportError as e:
-            self.unavailable = f"PyQt5.QtMultimedia is missing ({e})"
+        if QAudioOutput is None or QAudioDeviceInfo is None or QAudioFormat is None or QAudio is None:
+            self.unavailable = f"PyQt5.QtMultimedia is missing ({_QT_MULTIMEDIA_ERR})"
             self._end(1, self.unavailable)
             return
         fmt = QAudioFormat()
@@ -3606,36 +3614,39 @@ class MainWindow(QMainWindow):
 
     def _send_feedback(self):
         """Send 500 ms loss/freeze/throughput telemetry back to the host's AIMD controller."""
-        if not CLIENT_STATE.get("connected") or getattr(self, "_stream_paused", False):
-            return
-        dt_obj = getattr(self, "decoder_thread", None)
-        if dt_obj is None:
-            return
-        now = time.monotonic()
-        c = dt_obj.counters
-        relay = getattr(self, "video_relay", None)
-        r_recv, r_reord, r_skip, _r_late = relay.stats_snapshot() if relay is not None else (0, 0, 0, 0)
-        cur = (now, c.bytes, c.packets, c.damaged, c.freeze_ms, r_recv, r_reord, r_skip)
-        prev = getattr(self, "_fb_prev", None)
-        self._fb_prev = cur
-        if prev is None:
-            return
-        dt = max(0.1, cur[0] - prev[0])
-        d_bytes = max(0, cur[1] - prev[1])
-        d_pkts = max(0, cur[2] - prev[2])
-        d_damaged = max(0, cur[3] - prev[3])
-        d_freeze = max(0.0, cur[4] - prev[4])
-        d_recv = max(0, cur[5] - prev[5])
-        d_reord = max(0, cur[6] - prev[6])
-        d_skip = max(0, cur[7] - prev[7])
-        if d_recv + d_skip > 0:
-            loss_pct = 100.0 * d_skip / float(d_recv + d_skip)
-        elif d_pkts > 0:
-            loss_pct = 100.0 * d_damaged / float(d_pkts)
-        else:
-            loss_pct = 0.0
-        rx_kbps = (d_bytes * 8.0) / dt / 1000.0
-        self.send_control(f"FEEDBACK {loss_pct:.2f} {d_freeze:.0f} {rx_kbps:.0f} {d_skip} {d_reord}")
+        try:
+            if not CLIENT_STATE.get("connected") or getattr(self, "_stream_paused", False):
+                return
+            dt_obj = getattr(self, "decoder_thread", None)
+            if dt_obj is None:
+                return
+            now = time.monotonic()
+            c = dt_obj.counters
+            relay = getattr(self, "video_relay", None)
+            r_recv, r_reord, r_skip, _r_late = relay.stats_snapshot() if relay is not None else (0, 0, 0, 0)
+            cur = (now, c.bytes, c.packets, c.damaged, c.freeze_ms, r_recv, r_reord, r_skip)
+            prev = getattr(self, "_fb_prev", None)
+            self._fb_prev = cur
+            if prev is None:
+                return
+            dt = max(0.1, cur[0] - prev[0])
+            d_bytes = max(0, cur[1] - prev[1])
+            d_pkts = max(0, cur[2] - prev[2])
+            d_damaged = max(0, cur[3] - prev[3])
+            d_freeze = max(0.0, cur[4] - prev[4])
+            d_recv = max(0, cur[5] - prev[5])
+            d_reord = max(0, cur[6] - prev[6])
+            d_skip = max(0, cur[7] - prev[7])
+            if d_recv + d_skip > 0:
+                loss_pct = 100.0 * d_skip / float(d_recv + d_skip)
+            elif d_pkts > 0:
+                loss_pct = 100.0 * d_damaged / float(d_pkts)
+            else:
+                loss_pct = 0.0
+            rx_kbps = (d_bytes * 8.0) / dt / 1000.0
+            self.send_control(f"FEEDBACK {loss_pct:.2f} {d_freeze:.0f} {rx_kbps:.0f} {d_skip} {d_reord}")
+        except Exception as e:
+            logging.debug("Feedback send failed: %s", e)
 
     def _start_decoder_thread(self):
         self._start_video_relay()
@@ -3677,7 +3688,8 @@ class MainWindow(QMainWindow):
         group = QActionGroup(self)
         self.player_actions = {}
         for key, label in AUDIO_PLAYERS.items():
-            act = QAction(label, self, checkable=True)
+            act = QAction(label, self)
+            act.setCheckable(True)
             act.triggered.connect(lambda _on, k=key: set_audio_player(k))
             group.addAction(act)
             player.addAction(act)
@@ -3721,6 +3733,12 @@ class MainWindow(QMainWindow):
         return out
 
     def _poll_connection_state(self):
+        try:
+            self._poll_connection_state_inner()
+        except Exception as e:
+            logging.debug("Connection poll failed: %s", e)
+
+    def _poll_connection_state_inner(self):
         now = time.monotonic()
         try:
             self.banner.show_notices(self._banner_notices(now))
@@ -3956,18 +3974,21 @@ class MainWindow(QMainWindow):
             logging.debug(f"Stats update failed: {e}")
 
     def _drain_clipboard_inbox(self):
-        changed = False
-        while not CLIPBOARD_INBOX.empty():
-            text = CLIPBOARD_INBOX.get_nowait()
-            cb = QApplication.clipboard()
-            current = cb.text()
-            if text and text != current:
-                self.video_widget.ignore_clipboard = True
-                cb.setText(text)
-                self.video_widget.ignore_clipboard = False
-                changed = True
-        if changed:
-            self.video_widget.last_clipboard = QApplication.clipboard().text()
+        try:
+            changed = False
+            while not CLIPBOARD_INBOX.empty():
+                text = CLIPBOARD_INBOX.get_nowait()
+                cb = QApplication.clipboard()
+                current = cb.text()
+                if text and text != current:
+                    self.video_widget.ignore_clipboard = True
+                    cb.setText(text)
+                    self.video_widget.ignore_clipboard = False
+                    changed = True
+            if changed:
+                self.video_widget.last_clipboard = QApplication.clipboard().text()
+        except Exception as e:
+            logging.debug("Clipboard drain failed: %s", e)
 
     def dragEnterEvent(self, event):
         if event.mimeData().hasUrls():
@@ -4049,7 +4070,7 @@ class MainWindow(QMainWindow):
             except Exception as e:
                 logging.debug(f"GOODBYE send failed: {e}")
 
-        for timer_name in ("clip_timer", "status_timer", "stats_timer"):
+        for timer_name in ("clip_timer", "status_timer", "stats_timer", "feedback_timer"):
             timer = getattr(self, timer_name, None)
             if timer:
                 try:
@@ -4323,10 +4344,16 @@ def main():
     except Exception:
         pass
 
+    def _check_sig_quit():
+        if _sig_quit[0]:
+            for w in list(windows):
+                try:
+                    w.close()
+                except Exception:
+                    pass
+
     _sig_timer = QTimer()
-    _sig_timer.timeout.connect(
-        lambda: ([w.close() for w in list(windows)] if _sig_quit[0] else None)
-    )
+    _sig_timer.timeout.connect(_check_sig_quit)
     _sig_timer.start(200)
 
     ret = app.exec_()
